@@ -257,7 +257,7 @@ class Sbzbjz(_PluginBase):
         "统计 Sky 骰子板块的顺子 / 豹子走势并推送下注建议。"
         "默认只提示不下注；骰子赔率为负期望，请理性看待。"
     )
-    plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/gambling.png"
+    plugin_icon = "https://raw.githubusercontent.com/yun007001/MoviePilot-Plugins/main/icons/sbzbjz.png"
     plugin_version = __version__
     plugin_author = "sbzbjz"
     author_url = "https://github.com/"
