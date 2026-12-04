@@ -50,7 +50,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -607,6 +607,53 @@ class Sbzbjz(_PluginBase):
             return True, "运行中（自动下注已降级为只提示：读不到站点 Cookie）"
         return True, "运行中"
 
+    @staticmethod
+    def _to_v3_form(fields: List[dict]) -> List[dict]:
+        """把内部字段定义转换成 V3 宿主能渲染的 Vuetify JSON。
+
+        V3 只认 ``component`` / ``props`` / ``content`` 结构，
+        V2 的 ``id`` / ``title`` / ``type`` 会被整段忽略——配置页因此一片空白。
+        ``props.model`` 就是 :meth:`_apply_config` 读取的 key，必须一一对应。
+        """
+        rows: List[dict] = []
+        cols: List[dict] = []
+        for field in fields:
+            kind = field.get("type")
+            props: Dict[str, Any] = {
+                "model": field["id"],
+                "label": field["title"],
+            }
+            if kind == "switch":
+                component = "VSwitch"
+            elif kind == "select":
+                component = "VSelect"
+                props["multiple"] = True
+                props["chips"] = True
+                props["items"] = [
+                    {"title": opt["title"], "value": opt["value"]}
+                    for opt in field.get("options", [])
+                ]
+            else:
+                component = "VTextField"
+                if field.get("placeholder"):
+                    props["placeholder"] = field["placeholder"]
+            if field.get("tooltip"):
+                props["hint"] = field["tooltip"]
+                props["persistent-hint"] = True
+            cols.append(
+                {
+                    "component": "VCol",
+                    "props": {"cols": 12, "md": 6},
+                    "content": [{"component": component, "props": props}],
+                }
+            )
+            if len(cols) == 2:
+                rows.append({"component": "VRow", "content": cols})
+                cols = []
+        if cols:
+            rows.append({"component": "VRow", "content": cols})
+        return [{"component": "VForm", "content": rows}]
+
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         """配置表单。每个 ``id`` 必须与 :meth:`_apply_config` 读取的 key 完全一致。"""
         threshold_text = ",".join(
@@ -889,7 +936,7 @@ class Sbzbjz(_PluginBase):
             "take_profit": self._take_profit,
             "cron": self._cron,
         }
-        return form, default
+        return self._to_v3_form(form), default
 
     # ======================================================================
     # 页面 / API / 定时 / 命令
@@ -911,7 +958,7 @@ class Sbzbjz(_PluginBase):
             + list(bodies),
         }
 
-    def get_page(self) -> Tuple[List[dict], Dict[str, Any]]:
+    def get_page(self) -> List[dict]:
         """详情页面。
 
         只展示已经落盘的事实与概率常识；`current_miss` 明确标注为
@@ -1051,11 +1098,7 @@ class Sbzbjz(_PluginBase):
                 ],
             ),
         ]
-        return elements, {
-            "sample_size": int(summary.get("sample_size") or 0),
-            "last_message": str(last.get("message") or ""),
-            "updated_at": str(state.get("updated_at") or ""),
-        }
+        return elements
 
     def get_api(self) -> List[dict]:
         """只读接口为主；手动触发接口也不直接下注，只生成建议。"""

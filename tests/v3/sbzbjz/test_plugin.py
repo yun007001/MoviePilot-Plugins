@@ -333,17 +333,37 @@ class TestPlugin(unittest.TestCase):
 
     def test_form_ids_match_defaults(self) -> None:
         form, default = self.plugin.get_form()
-        ids = [item["id"] for item in form]
+        # V3 结构：VForm > VRow > VCol > 控件 props.model
+        self.assertEqual(len(form), 1)
+        self.assertEqual(form[0]["component"], "VForm")
+        ids: list[str] = []
+        components: set[str] = set()
+        for row in form[0]["content"]:
+            self.assertEqual(row["component"], "VRow")
+            for col in row["content"]:
+                self.assertEqual(col["component"], "VCol")
+                for widget in col["content"]:
+                    components.add(widget["component"])
+                    ids.append(widget["props"]["model"])
         self.assertEqual(len(ids), len(set(ids)))
         self.assertEqual(set(ids), set(default))
         self.assertIn("only_notify", ids)
         self.assertIn("cron", ids)
+        self.assertTrue(components.issubset({"VSwitch", "VTextField", "VSelect"}))
+        select_models = [
+            w["props"]["model"]
+            for row in form[0]["content"]
+            for col in row["content"]
+            for w in col["content"]
+            if w["component"] == "VSelect"
+        ]
+        self.assertEqual(select_models, ["plays"])
 
     def test_page_and_api(self) -> None:
-        elements, variables = self.plugin.get_page()
+        elements = self.plugin.get_page()
         self.assertIsInstance(elements, list)
         self.assertGreater(len(elements), 3)
-        self.assertIn("sample_size", variables)
+        self.assertTrue(all(x["component"] == "VCard" for x in elements))
         paths = [item["path"] for item in self.plugin.get_api()]
         self.assertEqual(paths, ["/status", "/history", "/stats", "/run"])
         for item in self.plugin.get_api():
