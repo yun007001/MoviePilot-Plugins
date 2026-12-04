@@ -50,7 +50,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -1542,6 +1542,13 @@ class Sbzbjz(_PluginBase):
                 self._scan_thread(tid, out)
                 if self._store.thread_status(tid) == ST_PARSED:
                     processed.append(tid)
+                # 失败即停：连续失败达到阈值立刻终止本轮，不再继续消耗配额与请求。
+                # 之前只在循环结束后判断，会先打满 budget 次失败请求才停，白白浪费一整天额度。
+                if int(self._store.summary().get("consecutive_failures") or 0) >= max(
+                    1, int(self._failure_limit)
+                ):
+                    self._log("warning", "连续失败达到上限，提前终止本轮扫描")
+                    break
             out["sample_size"] = len(self._store.history())
             if bootstrapping:
                 self._log(
