@@ -137,7 +137,7 @@ sbzbjz/
 
 1. 把本仓库地址填入 MoviePilot 的 `PLUGIN_MARKET`（多个仓库用逗号分隔），例如：
    ```
-   https://github.com/<你的GitHub用户名>/sbzbjz
+   https://github.com/yun007001/MoviePilot-Plugins
    ```
 2. 在插件市场刷新索引，安装「逮顺捉豹」。`release: false` 是**刻意设置**：第三方仓库没有 Release 压缩包，宿主据此直接从 `plugins.v3/sbzbjz/` 拉源码；设成 `true` 反而会先找 zip、失败再回退。
 3. 更新插件后**重启一次 MoviePilot**：V3 的动态路由只在插件加载时注册，不重启会出现按钮 404。
