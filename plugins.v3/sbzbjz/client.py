@@ -501,19 +501,23 @@ class SkyClient:
     def fetch_thread(
         self,
         tid: int,
-        page: int = 1,
+        page: int = 0,
         *,
         forumid: int = 71,
         path: str = "forums.php",
     ) -> str:
-        """抓帖子详情页。HDSky 是 NexusPHP，帖子键是 ``topicid`` 而非 ``tid``。"""
+        """抓帖子详情页。HDSky 是 NexusPHP，帖子键是 ``topicid`` 而非 ``tid``。
+
+        注意页码：NexusPHP 的 ``page=0`` 才是**第一页**（列表里显示为「1」），
+        ``page=1`` 是第二页。首楼（开奖播报/评分）在第一页，所以默认取 0。
+        """
         return self.get(
             path,
             params={
                 "action": "viewtopic",
                 "forumid": int(forumid),
                 "topicid": int(tid),
-                "page": max(1, int(page)),
+                "page": max(0, int(page)),
             },
             referer=(
                 f"{self.base_url}/forums.php?action=viewforum&forumid={int(forumid)}"

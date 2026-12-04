@@ -50,7 +50,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.4"
+__version__ = "0.2.5"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -1391,11 +1391,16 @@ class Sbzbjz(_PluginBase):
                     self._log("warning", f"板块 {forumid} 第 {page} 页抓取失败：{exc}")
                     break
                 try:
-                    tids = parsers.extract_tids(raw, self._thread_pattern)
+                    # 只认标题含「本轮开奖」的骰子帖，过滤掉置顶公告/失物认领/
+                    # 喜报分享等非骰子帖和 ?topicid=X&page=N 分页链接，
+                    # 否则它们会当成骰子帖去抓详情、解析必然失败、污染失败计数。
+                    refs = parsers.extract_thread_refs(
+                        raw, self._thread_pattern, require_text="本轮开奖"
+                    )
                 except parsers.ParseError as exc:
                     self._log("warning", f"板块 {forumid} 第 {page} 页 tid 解析失败：{exc}")
                     continue
-                for tid in tids:
+                for tid, _title in refs:
                     if tid not in seen:
                         seen.add(tid)
                         ordered.append(tid)
@@ -1448,7 +1453,12 @@ class Sbzbjz(_PluginBase):
         try:
             roll = parsers.extract_roll(raw, self._dice_pattern)
         except parsers.ParseError as exc:
-            # 解析失败是真·失败态，用 ST_FAILED 而不是 ST_SEEN（后者语义是"待抓详情"）。
+            # 未开奖的帖子（标题只有时间、还没有【】结果）不是错误，别标记失败：
+            # 标记成 ST_FAILED 会让它在开奖后永久不再被抓，反而漏掉这一局。
+            if parsers.looks_pending(raw):
+                self._log("debug", f"帖子 {tid} 尚未开奖，保留待下轮再抓")
+                return
+            # 真·解析失败（页面有【】但格式对不上）：用 ST_FAILED 暴露出来。
             self._store.upsert_thread(tid, status=ST_FAILED, parse_error=str(exc)[:200])
             self._store.record_error(f"骰子解析失败 tid={tid}: {exc}")
             self._log("warning", f"帖子 {tid} 骰子解析失败：{exc}")

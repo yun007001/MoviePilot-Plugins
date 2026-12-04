@@ -95,9 +95,14 @@ class TestParsers(unittest.TestCase):
         title = "本轮开奖时间: 2026-12-05 06:41:15 【 大 2,3,4 】"
         self.assertEqual(parsers.extract_roll(title), (2, 3, 4))
         self.assertEqual(parsers.extract_roll("【 小 6,5,4 】"), (6, 5, 4))
-        # 没有标题锚点就不猜
+        # 实站顺子/豹子标题（【 顺子 ... 】/【 豹子 ... 】）必须能解析，不能再漏
+        self.assertEqual(parsers.extract_roll("本轮开奖时间: 2026-12-05 07:36:39 【 顺子 2,3,4 】"), (2, 3, 4))
+        self.assertEqual(parsers.extract_roll("本轮开奖时间: 2026-12-05 08:00:00 【 豹子 6,6,6 】"), (6, 6, 6))
+        # 正文格式（已取样，1 楼播报「本轮开奖: 4,3,4 大」）作为可靠兜底
+        self.assertEqual(parsers.extract_roll("本轮开奖: 2,3,4 大"), (2, 3, 4))
+        # 真正没有任何开奖结果（未开奖）才不猜
         with self.assertRaises(parsers.ParseError):
-            parsers.extract_roll("本轮开奖: 2,3,4 大")
+            parsers.extract_roll("本轮开奖时间: 2026-12-05 07:47:40")
 
     def test_settle_optional_and_strict(self) -> None:
         self.assertIsNone(parsers.try_extract_settle("尚未开奖"))
@@ -276,7 +281,8 @@ class _FakeClient:
         self.daily_count = 0
         self.replies: list[tuple[int, str, str]] = []
         self.html = (
-            '<a href="forums.php?action=viewtopic&forumid=71&topicid=777">t</a>'
+            '<a href="forums.php?action=viewtopic&forumid=71&topicid=777">'
+            "本轮开奖时间: 2026-12-05 06:41:15 【 大 2,3,4 】</a>"
         )
 
     def fetch_list(self, forumid: int, page: int = 1, **_kwargs: object) -> str:

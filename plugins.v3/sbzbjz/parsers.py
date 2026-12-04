@@ -55,11 +55,23 @@ class ParseError(Exception):
 #: ``forums.php?action=viewtopic&forumid=71&topicid=86224``。
 DEFAULT_THREAD_PATTERN = r"topicid=(\d+)"
 
-#: 骰子点数。HDSky 的真实标题格式（已取样）：
-#: ``本轮开奖时间: 2026-12-05 06:41:15 【 大 4,3,4 】``
-#: 正文另有 ``本轮开奖: 4,3,4 大``。锚定【】避免误抓楼层里的其它数字。
+#: 骰子点数。HDSky 的真实标题格式（已取样，2026-12-05 实站）：
+#:   ``本轮开奖时间: 2026-12-05 06:41:15 【 大 4,3,4 】``
+#:   ``本轮开奖时间: 2026-12-05 07:36:39 【 顺子 2,3,4 】``
+#:   ``本轮开奖时间: 2026-12-05 07:25:27 【 小 1,1,3 】``
+#: 注意【】里的标签可能是 大 / 小 / 顺子 / 豹子——**不只是大/小**。
+#: 早期版本只写 ``[大小]``，导致顺子、豹子（本插件核心玩法）永远匹配失败，
+#: 这里放宽为任意 1–3 个中文字标签，避免再漏。正文另有 ``本轮开奖: 4,3,4 大``。
 #: 保留通用写法作为备选：r"(?<!\d)([1-6])\s*[,，、\-+·]*\s*([1-6])\s*[,，、\-+·]*\s*([1-6])(?!\d)"
-DEFAULT_DICE_PATTERN = r"【\s*[大小]\s*([1-6])\s*[,，]\s*([1-6])\s*[,，]\s*([1-6])\s*】"
+DEFAULT_DICE_PATTERN = (
+    r"【\s*[\u4e00-\u9fa5]{1,3}\s*([1-6])\s*[,，]\s*([1-6])\s*[,，]\s*([1-6])\s*】"
+)
+
+#: 正文兜底格式：``本轮开奖: 4,3,4 大``（数字在前、标签在后）。
+#: 标题【】缺失时（个别帖子正文先于标题更新）用它兜底。
+DEFAULT_DICE_BODY_PATTERN = (
+    r"本轮开奖\s*[:：]\s*([1-6])\s*[,，]\s*([1-6])\s*[,，]\s*([1-6])"
+)
 
 #: 机器人结算原文（已取样）：
 #: ``[评分] 2026-12-05 06:30:41 - aoqilajiao -100 评分理由:颁奖 评分总和: -100``
@@ -165,6 +177,62 @@ def extract_tids(raw_html: str, pattern: str = DEFAULT_THREAD_PATTERN) -> list[i
     return ordered
 
 
+_ANCHOR_RE = re.compile(
+    r"<a\b[^>]*\bhref=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def extract_thread_refs(
+    raw_html: str,
+    pattern: str = DEFAULT_THREAD_PATTERN,
+    require_text: str = "本轮开奖",
+) -> list[tuple[int, str]]:
+    """从列表页抽出 (tid, 标题) 对，**只保留标题含 ``require_text`` 的骰子帖**。
+
+    为什么不能只用 :func:`extract_tids`：掷骰子板块里混着置顶公告、失物认领、
+    喜报分享等非骰子帖，以及 ``?topicid=X&page=N`` 这种分页链接。如果见到
+    ``topicid=\\d+`` 就抓，会把这些非骰子帖当成骰子帖去请求详情页，解析必然
+    失败，白白污染连续失败计数、甚至触发当日停牌。
+
+    真实页面的骰子帖链接长这样（已取样）：
+    ``<a href="?action=viewtopic&forumid=71&topicid=86229">本轮开奖时间: ... 【 顺子 2,3,4 】</a>``
+    而公告/分页链接的锚文本不是「本轮开奖」，据此过滤。
+
+    Args:
+        raw_html: 列表页原始 HTML。
+        pattern: 从 href 里取 tid 的正则（默认 ``topicid=(\\d+)``）。
+        require_text: 锚文本必须包含的子串；传空串则不过滤。
+
+    Raises:
+        ParseError: 一个符合条件的帖子链接都没找到。
+    """
+    if not raw_html:
+        raise ParseError("tid", pattern, "", "页面内容为空")
+    compiled = compile_pattern(pattern, re.IGNORECASE)
+    seen: set[int] = set()
+    refs: list[tuple[int, str]] = []
+    for match in _ANCHOR_RE.finditer(raw_html):
+        href = match.group(1)
+        text = strip_tags(match.group(2)).strip()
+        tid_match = compiled.search(href)
+        if not tid_match:
+            continue
+        try:
+            tid = int(tid_match.group(1))
+        except (IndexError, ValueError):
+            continue
+        if tid <= 0 or tid in seen:
+            continue
+        if require_text and require_text not in text:
+            continue
+        seen.add(tid)
+        refs.append((tid, text))
+    if not refs:
+        raise ParseError("tid", pattern, raw_html, "未找到满足标题条件的帖子链接")
+    return refs
+
+
 def extract_page_links(raw_html: str, pattern: str) -> list[str]:
     """抽出分页链接（可选，用于判断是否需要继续翻页）。"""
     if not raw_html:
@@ -178,17 +246,7 @@ def extract_page_links(raw_html: str, pattern: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def extract_rolls(raw: str, pattern: str = DEFAULT_DICE_PATTERN) -> list[tuple[int, int, int]]:
-    """抽出文本中所有"三颗骰子"组合。
-
-    输入可以是原始 HTML，也可以是已清洗的文本；内部会再清洗一次。
-
-    Raises:
-        ParseError: 一个组合都没匹配到。
-    """
-    text = clean(raw)
-    if not text:
-        raise ParseError("dice", pattern, "", "清洗后文本为空")
+def _rolls_with(text: str, pattern: str) -> list[tuple[int, int, int]]:
     compiled = compile_pattern(pattern)
     rolls: list[tuple[int, int, int]] = []
     for match in compiled.finditer(text):
@@ -198,9 +256,45 @@ def extract_rolls(raw: str, pattern: str = DEFAULT_DICE_PATTERN) -> list[tuple[i
             continue
         if all(1 <= x <= 6 for x in (a, b, c)):
             rolls.append((a, b, c))
+    return rolls
+
+
+def extract_rolls(raw: str, pattern: str = DEFAULT_DICE_PATTERN) -> list[tuple[int, int, int]]:
+    """抽出文本中所有"三颗骰子"组合。
+
+    输入可以是原始 HTML，也可以是已清洗的文本；内部会再清洗一次。
+    使用默认标题正则匹配不到时，会自动用正文格式（``本轮开奖: 4,3,4 大``）
+    兜底再试一次，避免个别帖子标题未更新导致漏抓。
+
+    Raises:
+        ParseError: 一个组合都没匹配到。
+    """
+    text = clean(raw)
+    if not text:
+        raise ParseError("dice", pattern, "", "清洗后文本为空")
+    rolls = _rolls_with(text, pattern)
+    if not rolls and pattern == DEFAULT_DICE_PATTERN:
+        rolls = _rolls_with(text, DEFAULT_DICE_BODY_PATTERN)
     if not rolls:
         raise ParseError("dice", pattern, text)
     return rolls
+
+
+def looks_pending(raw: str) -> bool:
+    """判断这是不是一个"骰子帖但尚未开奖"的页面。
+
+    真实列表里会出现标题只有时间、还没有【】结果的帖子：
+    ``本轮开奖时间: 2026-12-05 07:47:40``。这种帖子不是解析错误，
+    只是还没开奖；若当成 ``ST_FAILED`` 会把它永久拉黑，等开奖后反而漏抓。
+
+    判定依据：页面是骰子帖（含「本轮开奖」）且**完全找不到【】**。
+    若页面里有【】但正则没匹配上，则说明格式变了，应作为真·失败暴露出来
+    （此时本函数返回 False，让上层记 ``ST_FAILED``）。
+    """
+    text = clean(raw)
+    if "本轮开奖" not in text:
+        return False
+    return "【" not in text
 
 
 def extract_roll(
