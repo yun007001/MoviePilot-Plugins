@@ -371,11 +371,16 @@ class TestPlugin(unittest.TestCase):
             self.assertNotEqual(item["auth"], "none")
 
     def test_state_disabled_and_ready(self) -> None:
+        # V3 契约：get_state() 必须返回 bool（宿主直接塞进 state: Optional[bool]），
+        # 返回 (bool, str) 元组会导致插件列表/配置页序列化失败而整片空白。
         self.plugin._enabled = False
-        self.assertFalse(self.plugin.get_state()[0])
+        self.assertIs(self.plugin.get_state(), False)
         self.plugin._enabled = True
-        ready, text = self.plugin.get_state()
-        self.assertTrue(ready, text)
+        state = self.plugin.get_state()
+        self.assertIsInstance(state, bool)
+        self.assertIs(state, True)
+        # 可读状态说明改用 _state_text()
+        self.assertEqual(self.plugin._state_text(), "运行中")
 
     def test_bad_pattern_falls_back(self) -> None:
         self.plugin._apply_config({"thread_pattern": "([unclosed"})

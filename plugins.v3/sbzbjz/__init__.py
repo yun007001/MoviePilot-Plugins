@@ -50,7 +50,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -63,12 +63,23 @@ __version__ = "0.2.2"
 from app.plugins import _PluginBase  # noqa: E402
 
 try:  # 事件总线：缺了就不能注册命令，但插件本体照常工作
-    from app.sdk.events import EventType, eventmanager
+    from app.sdk.events import eventmanager
 
     _HAS_EVENTS = True
 except Exception:  # pragma: no cover - 仅在某些宿主版本触发
-    EventType = None  # type: ignore[assignment]
     eventmanager = None  # type: ignore[assignment]
+    _HAS_EVENTS = False
+
+try:
+    # V3 把 EventType 放在 app.schemas.types；部分旧版放在 app.sdk.events。
+    from app.schemas.types import EventType  # type: ignore
+except Exception:  # pragma: no cover
+    try:
+        from app.sdk.events import EventType  # type: ignore
+    except Exception:
+        EventType = None  # type: ignore[assignment]
+
+if eventmanager is None or EventType is None:
     _HAS_EVENTS = False
 
 try:  # 定时任务触发器
@@ -137,7 +148,12 @@ def _as_bool(value: Any, default: bool = False) -> bool:
 
 def _as_int(value: Any, default: int = 0, *, minimum: Optional[int] = None) -> int:
     try:
-        result = int(str(value).strip())
+        text = str(value).strip()
+        try:
+            result = int(text)
+        except ValueError:
+            # 兼容 "10.0" / "1e3" 这类数字型表单可能传来的浮点字符串
+            result = int(float(text))
     except (TypeError, ValueError):
         result = default
     if minimum is not None and result < minimum:
@@ -373,8 +389,10 @@ class Sbzbjz(_PluginBase):
                 self._log("warning", f"停止时落盘失败：{exc}")
             except Exception:
                 pass
-        self._client = None
-        self._store = None
+        with self._lock:
+            self._client = None
+            self._store = None
+            self._bootstrap_thread = None
         try:
             self._formhash_cache.clear()
         except Exception:
@@ -586,26 +604,38 @@ class Sbzbjz(_PluginBase):
     # ------------------------------------------------------------------
     # 宿主契约：状态与配置表单
     # ------------------------------------------------------------------
-    def get_state(self) -> Tuple[bool, str]:
-        """返回 (是否可用, 中文说明)。说明要能直接贴给用户看。"""
+    def get_state(self) -> bool:
+        """返回插件是否可用（V3 契约：**必须是 bool**）。
+
+        宿主会把返回值直接塞进 Pydantic 的 ``state: Optional[bool]`` 字段
+        （见 app/core/plugin.py）。这里若返回 ``(bool, str)`` 元组，序列化会
+        失败，插件列表/详情/配置页随之整片空白——这正是"点开无配置、无数据"
+        的根因之一。且本方法会被高频调用，绝不能在里面读站点 Cookie（会刷屏）。
+        """
         if not self._enabled:
-            return False, "插件未启用"
+            return False
         if not str(self._site_name or "").strip():
-            return False, "未配置站点名"
+            return False
         if not str(self._base_url or "").startswith("http"):
-            return False, "站点地址无效，应以 http(s):// 开头"
+            return False
         if not self._forumids:
-            return False, "未配置板块 ID"
+            return False
         if self._store is None:
-            return False, "数据未初始化，请重新保存一次插件配置"
-        wants_bet = (
-            self._auto_bet
-            and not self._only_notify
-            and not self._dry_run
-        )
+            return False
+        return True
+
+    def _state_text(self) -> str:
+        """给页面/接口用的可读状态说明（与 :meth:`get_state` 互补）。"""
+        if not self._enabled:
+            return "插件未启用"
+        if not str(self._site_name or "").strip():
+            return "未配置站点名"
+        if self._store is None:
+            return "数据未初始化，请重新保存一次插件配置"
+        wants_bet = self._auto_bet and not self._only_notify and not self._dry_run
         if wants_bet and self._cookie_provider() is None:
-            return True, "运行中（自动下注已降级为只提示：读不到站点 Cookie）"
-        return True, "运行中"
+            return "运行中（自动下注已降级为只提示：读不到站点 Cookie）"
+        return "运行中"
 
     @staticmethod
     def _to_v3_form(fields: List[dict]) -> List[dict]:
@@ -639,7 +669,7 @@ class Sbzbjz(_PluginBase):
                     props["placeholder"] = field["placeholder"]
             if field.get("tooltip"):
                 props["hint"] = field["tooltip"]
-                props["persistent-hint"] = True
+                props["persistentHint"] = True
             cols.append(
                 {
                     "component": "VCol",
@@ -656,10 +686,13 @@ class Sbzbjz(_PluginBase):
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         """配置表单。每个 ``id`` 必须与 :meth:`_apply_config` 读取的 key 完全一致。"""
-        threshold_text = ",".join(
-            f"{key}:{self._miss_threshold.get(key, strategy.DEFAULT_MISS_THRESHOLD[key])}"
-            for key in (dice.SHUNZI, dice.BAOZI)
-        )
+        try:
+            threshold_text = ",".join(
+                f"{key}:{self._miss_threshold.get(key, strategy.DEFAULT_MISS_THRESHOLD[key])}"
+                for key in (dice.SHUNZI, dice.BAOZI)
+            )
+        except Exception:
+            threshold_text = "顺子:8,豹子:35"
         form: List[dict] = [
             # ---- 总开关 ----
             {
@@ -936,7 +969,36 @@ class Sbzbjz(_PluginBase):
             "take_profit": self._take_profit,
             "cron": self._cron,
         }
-        return self._to_v3_form(form), default
+        try:
+            return self._to_v3_form(form), default
+        except Exception as exc:  # 兜底：表单构建异常也绝不返回空白配置页
+            self._log("error", f"构建配置表单失败，改用最小表单：{exc}")
+            return (
+                [
+                    {
+                        "component": "VForm",
+                        "content": [
+                            {
+                                "component": "VSwitch",
+                                "props": {"model": "enabled", "label": "启用插件"},
+                            },
+                            {
+                                "component": "VTextField",
+                                "props": {"model": "site_name", "label": "站点名称"},
+                            },
+                            {
+                                "component": "VTextField",
+                                "props": {"model": "forumids", "label": "板块 ID"},
+                            },
+                        ],
+                    }
+                ],
+                {
+                    "enabled": self._enabled,
+                    "site_name": self._site_name,
+                    "forumids": ",".join(str(i) for i in self._forumids),
+                },
+            )
 
     # ======================================================================
     # 页面 / API / 定时 / 命令
@@ -1143,6 +1205,7 @@ class Sbzbjz(_PluginBase):
             "message": "",
             "data": {
                 "state": self.get_state(),
+                "state_text": self._state_text(),
                 "enabled": self._enabled,
                 "only_notify": self._only_notify,
                 "auto_bet": self._auto_bet,
@@ -1312,10 +1375,18 @@ class Sbzbjz(_PluginBase):
         ordered: List[int] = []
         seen: set[int] = set()
         page_limit = max(1, int(pages if pages is not None else self._max_pages))
+        req_limit = int(self._max_requests_per_day)
         for forumid in self._forumids:
             for page in range(1, page_limit + 1):
+                if self._stop_event.is_set():
+                    break
+                if req_limit > 0 and self._client.daily_count >= req_limit:
+                    self._log("info", "列表页翻页时当日请求配额已用尽，停止翻页")
+                    break
                 try:
                     raw = self._client.fetch_list(int(forumid), page)
+                except (AuthError, QuotaExceeded):
+                    raise
                 except Exception as exc:
                     self._log("warning", f"板块 {forumid} 第 {page} 页抓取失败：{exc}")
                     break
@@ -1339,6 +1410,8 @@ class Sbzbjz(_PluginBase):
                 continue
             try:
                 raw = self._client.fetch_thread(tid, forumid=self._forumids[0])
+            except (AuthError, QuotaExceeded):
+                raise
             except Exception as exc:
                 self._store.record_error(f"结算轮询失败 tid={tid}: {exc}")
                 self._log("warning", f"帖子 {tid} 结算轮询失败：{exc}")
@@ -1356,6 +1429,8 @@ class Sbzbjz(_PluginBase):
         """详情页解析：formhash、骰子、结算。解析失败只记错误，不猜值。"""
         try:
             raw = self._client.fetch_thread(tid, forumid=self._forumids[0])
+        except (AuthError, QuotaExceeded):
+            raise
         except Exception as exc:
             self._store.record_error(f"详情页抓取失败 tid={tid}: {exc}")
             self._log("warning", f"帖子 {tid} 抓取失败：{exc}")
@@ -1373,7 +1448,8 @@ class Sbzbjz(_PluginBase):
         try:
             roll = parsers.extract_roll(raw, self._dice_pattern)
         except parsers.ParseError as exc:
-            self._store.upsert_thread(tid, status=ST_SEEN, parse_error=str(exc)[:200])
+            # 解析失败是真·失败态，用 ST_FAILED 而不是 ST_SEEN（后者语义是"待抓详情"）。
+            self._store.upsert_thread(tid, status=ST_FAILED, parse_error=str(exc)[:200])
             self._store.record_error(f"骰子解析失败 tid={tid}: {exc}")
             self._log("warning", f"帖子 {tid} 骰子解析失败：{exc}")
             return
@@ -1398,7 +1474,17 @@ class Sbzbjz(_PluginBase):
         }
         with self._lock:
             if self._running:
-                return self._finish(out, False, "上一轮尚未结束，本轮跳过")
+                # 不调用 _finish：否则会覆盖正在执行那一轮的 _last_result/_last_error
+                self._log("info", "上一轮尚未结束，本轮跳过")
+                return {
+                    "trigger": trigger,
+                    "started_at": out["started_at"],
+                    "ok": False,
+                    "message": "上一轮尚未结束，本轮跳过",
+                    "scanned": 0,
+                    "new_records": 0,
+                    "settled": 0,
+                }
             self._running = True
 
         try:
@@ -1422,6 +1508,7 @@ class Sbzbjz(_PluginBase):
             if not ok:
                 return self._finish(out, False, reason)
 
+            fail_before = int(self._store.summary().get("consecutive_failures") or 0)
             out["settled"] = self._settle_pending()
 
             # ---- 样本策略：首次补齐后只做增量 ----
@@ -1443,11 +1530,13 @@ class Sbzbjz(_PluginBase):
             random.shuffle(fresh)
             out["scanned"] = len(fresh)
             processed: List[int] = []
+            req_limit = int(self._max_requests_per_day)
             for tid in fresh[:budget]:
                 if self._stop_event.is_set():
                     self._log("info", "收到停止信号，本轮扫描提前结束")
                     break
-                if self._client.daily_count >= max(1, int(self._max_requests_per_day)):
+                # 0 表示不限；只有 >0 时才按配额截止（原写法 max(1,0)=1 会把"不限"变成只跑一条）
+                if req_limit > 0 and self._client.daily_count >= req_limit:
                     self._log("warning", "当日请求配额已用尽，提前结束本轮扫描")
                     break
                 self._scan_thread(tid, out)
@@ -1531,7 +1620,14 @@ class Sbzbjz(_PluginBase):
                                 if self._mark_notice_read:
                                     self._mark_read_best_effort(formhash)
 
-            self._store.reset_failures()
+            fail_after = int(self._store.summary().get("consecutive_failures") or 0)
+            if fail_after > fail_before and fail_after >= max(1, int(self._failure_limit)):
+                reason_fail = f"连续失败 {fail_after} 次，已停止当日任务"
+                self._store.halt_day(reason_fail)
+                return self._finish(out, False, reason_fail)
+            if fail_after <= fail_before:
+                # 仅当本轮无新增失败才清零；否则"每轮清零"会让 failure_limit 永远触发不了
+                self._store.reset_failures()
             self._store.touch_run()
             return self._finish(out, True, "本轮完成")
         except AuthError as exc:
@@ -1543,7 +1639,10 @@ class Sbzbjz(_PluginBase):
             return self._finish(out, False, f"请求配额已用尽：{exc}")
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
-            self._store.record_error(message)
+            try:
+                self._store.record_error(message)
+            except Exception:
+                pass
             self._log("error", f"轮次异常：{message}\n{traceback.format_exc()[-800:]}")
             try:
                 failures = int(self._store.summary().get("consecutive_failures") or 0)
