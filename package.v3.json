@@ -4,9 +4,9 @@
     "description": "统计 HDSky 掷骰子板块的顺子与豹子走势并推送魔力参与建议。默认只提示不参与；首轮补齐 200-300 条样本后只做增量，两种玩法返还率均低于 100%。",
     "labels": "站点,统计,提醒",
     "version": "0.2.1",
-    "icon": "https://raw.githubusercontent.com/<你的GitHub用户名>/sbzbjz/main/icons/sbzbjz.png",
+    "icon": "https://raw.githubusercontent.com/yun007001/sbzbjz/main/icons/sbzbjz.png",
     "author": "sbzbjz",
-    "project_url": "https://github.com/<你的GitHub用户名>/sbzbjz",
+    "project_url": "https://github.com/yun007001/sbzbjz",
     "level": 1,
     "system_version": ">=3.2.3,<4",
     "history": {
