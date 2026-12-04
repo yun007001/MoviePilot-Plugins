@@ -1,0 +1,25 @@
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 插件运行数据（含状态与历史样本，绝不入库）
+plugins.v3/sbzbjz/state.json
+plugins.v3/sbzbjz/*.json
+!plugins.v3/sbzbjz/package.v3.json
+
+# 本地环境与编辑器
+.env
+.env.*
+.venv/
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# 测试产物
+.coverage
+htmlcov/

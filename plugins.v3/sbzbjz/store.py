@@ -1,0 +1,441 @@
+"""持久化与幂等层。
+
+这一层只做三件事，且每件都必须能在进程崩溃后自愈：
+
+1. **原子落盘**：``state.json`` 永远要么是旧内容、要么是新内容，
+   不存在"写了一半"的中间态。做法是写临时文件 → ``os.replace``。
+2. **tid 幂等**：一个帖子只要被标记为 ``submitted``，就**永久**不再回复。
+   重复回复同一帖 = 重复扣钱，这是本插件最不能犯的错。
+3. **当日风控计数**：按 ``Asia/Shanghai`` 的零点切日，
+   而不是按 UTC 或服务器本地时区——否则"当日止损"会在错误的时间点重置。
+
+设计约束
+--------
+- 不导入宿主模块，只吃一个 ``data_dir`` 路径，因此可脱离 MoviePilot 单测。
+- 文件读写全部包在 ``threading.RLock`` 里。宿主可能同时从定时服务和
+  API 线程调用，没有锁的读-改-写会丢更新。
+- 数据格式带 ``version`` 字段。将来改结构时靠它做迁移，不靠猜。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import threading
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+#: 北京时间。固定 UTC+8，不用 zoneinfo，避免 Windows 上缺 tzdata 时炸掉。
+CN_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
+
+#: 当前数据格式版本
+STATE_VERSION = 1
+
+#: 保留的历史开奖局数（用于遗漏统计，够 300 局的窗口 + 余量）
+MAX_HISTORY = 800
+
+#: 保留的帖子状态条数（防止 state.json 无限膨胀）
+MAX_THREADS = 600
+
+#: 帖子状态机。只能单向推进，不可回退。
+ST_SEEN = "seen"          # 列表页发现了 tid，尚未抓详情
+ST_PARSED = "parsed"      # 详情页已解析出点数
+ST_SUBMITTED = "submitted"  # 已回复下注，等开奖
+ST_SETTLED = "settled"    # 已拿到机器人结算
+ST_FAILED = "failed"      # 解析连续失败，已放弃
+
+#: 允许"已提交"之后再进入的状态（只允许结算）
+_SETTLE_ALLOWED = (ST_SUBMITTED,)
+
+
+def today_str(now: datetime | None = None) -> str:
+    """返回北京时间下的日期字符串 ``YYYY-MM-DD``。"""
+    moment = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
+    return moment.strftime("%Y-%m-%d")
+
+
+def _now_iso() -> str:
+    return datetime.now(CN_TZ).isoformat(timespec="seconds")
+
+
+def _empty_day() -> dict[str, Any]:
+    return {
+        "date": "",
+        "bets": 0,
+        "staked": 0,
+        "wins": 0,
+        "losses": 0,
+        "profit": 0,
+        "requests": 0,
+        "errors": 0,
+        "halted": False,
+        "halt_reason": "",
+    }
+
+
+def default_state() -> dict[str, Any]:
+    """全新状态。"""
+    return {
+        "version": STATE_VERSION,
+        "updated_at": "",
+        "day": _empty_day(),
+        "totals": {"bets": 0, "staked": 0, "wins": 0, "losses": 0, "profit": 0},
+        "threads": {},
+        "history": [],
+        "parse_failures": 0,
+        "consecutive_failures": 0,
+        "last_error": "",
+        "last_run_at": "",
+    }
+
+
+class Store:
+    """``state.json`` 的读写门面。
+
+    Args:
+        data_dir: 数据目录。调用方传 ``self.get_data_path()``。
+        filename: 状态文件名，默认 ``state.json``。
+    """
+
+    def __init__(self, data_dir: str | os.PathLike[str], filename: str = "state.json") -> None:
+        self._dir = Path(data_dir)
+        self._path = self._dir / filename
+        self._lock = threading.RLock()
+        self._state: dict[str, Any] = default_state()
+        self._loaded = False
+
+    # -- 基础 ---------------------------------------------------------------
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def load(self) -> dict[str, Any]:
+        """从磁盘读入状态。文件缺失或损坏时**回退到空状态**并记录原因。
+
+        注意：损坏时不是抛异常中断整个插件，而是重建。
+        数据丢了可以再抓，插件起不来就彻底不能用了。
+        """
+        with self._lock:
+            if self._loaded:
+                return self._state
+            state = default_state()
+            if self._path.exists():
+                try:
+                    raw = self._path.read_text(encoding="utf-8")
+                    data = json.loads(raw) if raw.strip() else {}
+                    if isinstance(data, dict):
+                        state = self._migrate(data)
+                    else:
+                        state["last_error"] = "state.json 顶层不是对象，已重建"
+                except (OSError, ValueError) as exc:
+                    state["last_error"] = f"state.json 读取失败，已重建：{exc}"
+            self._state = state
+            self._loaded = True
+            return self._state
+
+    def _migrate(self, data: dict[str, Any]) -> dict[str, Any]:
+        """把磁盘上的旧结构补成当前结构。缺字段一律补默认值，不猜内容。"""
+        state = default_state()
+        state.update({k: v for k, v in data.items() if k in state})
+        # 嵌套结构逐层补齐，避免老文件缺键导致 KeyError
+        day = _empty_day()
+        if isinstance(data.get("day"), dict):
+            day.update({k: v for k, v in data["day"].items() if k in day})
+        state["day"] = day
+
+        totals = default_state()["totals"]
+        if isinstance(data.get("totals"), dict):
+            totals.update({k: v for k, v in data["totals"].items() if k in totals})
+        state["totals"] = totals
+
+        if not isinstance(state.get("threads"), dict):
+            state["threads"] = {}
+        if not isinstance(state.get("history"), list):
+            state["history"] = []
+        state["version"] = STATE_VERSION
+        return state
+
+    def save(self) -> None:
+        """原子写盘：临时文件 + ``os.replace``。
+
+        ``os.replace`` 在同一文件系统内是原子的（POSIX 与 Windows 皆然），
+        因此读者永远看不到半截文件。临时文件写在**同目录**，
+        跨目录 rename 可能退化成复制，就不再原子了。
+        """
+        with self._lock:
+            self._state["updated_at"] = _now_iso()
+            payload = json.dumps(self._state, ensure_ascii=False, indent=2)
+            self._dir.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".state.", suffix=".tmp", dir=str(self._dir)
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fp:
+                    fp.write(payload)
+                    fp.flush()
+                    os.fsync(fp.fileno())
+                os.replace(tmp_name, self._path)
+            except BaseException:
+                # 写失败必须清掉临时文件，否则数据目录会堆满 .state.*.tmp
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+
+    # -- 日期滚动 -----------------------------------------------------------
+
+    def roll_day(self, now: datetime | None = None) -> bool:
+        """跨日则重置当日计数。返回是否发生了重置。"""
+        with self._lock:
+            today = today_str(now)
+            if self._state["day"].get("date") == today:
+                return False
+            self._state["day"] = _empty_day()
+            self._state["day"]["date"] = today
+            return True
+
+    # -- 帖子状态 -----------------------------------------------------------
+
+    def get_thread(self, tid: int) -> dict[str, Any] | None:
+        with self._lock:
+            return self._state["threads"].get(str(tid))
+
+    def thread_status(self, tid: int) -> str | None:
+        item = self.get_thread(tid)
+        return item.get("status") if item else None
+
+    def is_settled_or_submitted(self, tid: int) -> bool:
+        """是否已处理过（已下注或已结算）。用于列表页快速过滤。"""
+        return self.thread_status(tid) in (ST_SUBMITTED, ST_SETTLED)
+
+    def upsert_thread(self, tid: int, **fields: Any) -> dict[str, Any]:
+        """写入/更新一个帖子的状态。
+
+        状态推进是**单向**的：``submitted`` 之后只接受 ``settled``，
+        任何试图把 ``submitted`` 改回 ``seen``/``parsed`` 的调用都会被忽略并记录。
+        这是幂等的最后一道闸门。
+        """
+        with self._lock:
+            key = str(tid)
+            item = self._state["threads"].get(key) or {"tid": int(tid), "created_at": _now_iso()}
+            current = item.get("status")
+            new_status = fields.get("status")
+            if (
+                current == ST_SUBMITTED
+                and new_status is not None
+                and new_status != ST_SETTLED
+            ):
+                # 拒绝回退：已下注的帖子不允许被重新处理
+                item["rejected_status"] = new_status
+                item["rejected_at"] = _now_iso()
+                self._state["threads"][key] = item
+                return item
+            item.update(fields)
+            item["updated_at"] = _now_iso()
+            self._state["threads"][key] = item
+            self._trim_threads()
+            return item
+
+    def _trim_threads(self) -> None:
+        """只保留最近的 ``MAX_THREADS`` 条，按 updated_at 排序。
+
+        ``submitted`` 但未结算的帖子**永不裁剪**——丢了它就等于丢了幂等保护，
+        可能导致重复下注。
+        """
+        threads = self._state["threads"]
+        if len(threads) <= MAX_THREADS:
+            return
+        pinned = {
+            k: v
+            for k, v in threads.items()
+            if v.get("status") in (ST_SUBMITTED, ST_FAILED)
+        }
+        rest = {k: v for k, v in threads.items() if k not in pinned}
+        ordered = sorted(
+            rest.items(),
+            key=lambda kv: str(kv[1].get("updated_at") or ""),
+            reverse=True,
+        )
+        keep = dict(ordered[: max(0, MAX_THREADS - len(pinned))])
+        keep.update(pinned)
+        self._state["threads"] = keep
+
+    def pending_settle(self) -> list[dict[str, Any]]:
+        """已下注但未结算的帖子，用于轮询开奖。"""
+        with self._lock:
+            return [
+                dict(v)
+                for v in self._state["threads"].values()
+                if v.get("status") == ST_SUBMITTED
+            ]
+
+    # -- 历史开奖 -----------------------------------------------------------
+
+    def add_history(self, tid: int, roll: Iterable[int], play: str, **extra: Any) -> bool:
+        """追加一条开奖记录（**插入到最前**，保持"最新在前"的约定）。
+
+        同一 ``tid`` 只记一次；重复调用返回 ``False``。
+        """
+        with self._lock:
+            for row in self._state["history"]:
+                if int(row.get("tid", -1)) == int(tid):
+                    return False
+            entry = {
+                "tid": int(tid),
+                "roll": [int(x) for x in roll],
+                "play": play,
+                "ts": _now_iso(),
+            }
+            entry.update(extra)
+            self._state["history"].insert(0, entry)
+            if len(self._state["history"]) > MAX_HISTORY:
+                del self._state["history"][MAX_HISTORY:]
+            return True
+
+    def history(self) -> list[dict[str, Any]]:
+        """返回历史开奖副本，最新在前（直接喂给 ``strategy.compute_stats``）。"""
+        with self._lock:
+            return [dict(r) for r in self._state["history"]]
+
+    # -- 计数与风控 ---------------------------------------------------------
+
+    def record_request(self, count: int = 1) -> None:
+        with self._lock:
+            self._state["day"]["requests"] += count
+
+    def record_error(self, message: str = "") -> None:
+        with self._lock:
+            self._state["day"]["errors"] += 1
+            self._state["consecutive_failures"] += 1
+            if message:
+                self._state["last_error"] = message[:500]
+
+    def reset_failures(self) -> None:
+        with self._lock:
+            self._state["consecutive_failures"] = 0
+
+    def record_bet(self, tid: int, play: str, amount: int) -> None:
+        """记一笔已提交的下注。**必须在提交成功后调用**，不能在提交前。"""
+        with self._lock:
+            day = self._state["day"]
+            day["bets"] += 1
+            day["staked"] += int(amount)
+            totals = self._state["totals"]
+            totals["bets"] += 1
+            totals["staked"] += int(amount)
+            self.upsert_thread(
+                tid, status=ST_SUBMITTED, play=play, bet=int(amount), bet_at=_now_iso()
+            )
+
+    def record_settle(self, tid: int, result: str, amount: int) -> None:
+        """记一笔结算。``result`` 为 ``win``/``lose``，``amount`` 为净盈亏（带符号）。"""
+        with self._lock:
+            day = self._state["day"]
+            totals = self._state["totals"]
+            if result == "win":
+                day["wins"] += 1
+                totals["wins"] += 1
+            else:
+                day["losses"] += 1
+                totals["losses"] += 1
+            day["profit"] += int(amount)
+            totals["profit"] += int(amount)
+            self.upsert_thread(
+                tid,
+                status=ST_SETTLED,
+                settle=result,
+                settle_amount=int(amount),
+                settled_at=_now_iso(),
+            )
+
+    def halt_day(self, reason: str) -> None:
+        """当日停止。次日 ``roll_day`` 时自动恢复。"""
+        with self._lock:
+            self._state["day"]["halted"] = True
+            self._state["day"]["halt_reason"] = reason[:200]
+
+    def day_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._state["day"])
+
+    def totals_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._state["totals"])
+
+    def check_risk(
+        self,
+        *,
+        max_bets_per_day: int = 0,
+        max_stake_per_day: int = 0,
+        stop_loss: int = 0,
+        take_profit: int = 0,
+        max_requests_per_day: int = 0,
+    ) -> tuple[bool, str]:
+        """当日风控闸门。
+
+        Returns:
+            ``(allowed, reason)``。``allowed=False`` 时 ``reason`` 是给用户看的中文说明。
+
+        阈值传 ``0`` 表示不限制。止损/止盈判断的是**当日净盈亏**：
+        亏损达到 ``-stop_loss`` 或盈利达到 ``take_profit`` 即当日停手。
+        """
+        with self._lock:
+            day = self._state["day"]
+            if day.get("halted"):
+                return False, f"当日已停止：{day.get('halt_reason') or '触发风控'}"
+            if max_bets_per_day > 0 and day["bets"] >= max_bets_per_day:
+                return False, f"当日下注次数已达上限 {max_bets_per_day} 笔"
+            if max_stake_per_day > 0 and day["staked"] >= max_stake_per_day:
+                return False, f"当日投入魔力已达上限 {max_stake_per_day} 点"
+            if max_requests_per_day > 0 and day["requests"] >= max_requests_per_day:
+                return False, f"当日请求数已达上限 {max_requests_per_day} 次"
+            if stop_loss > 0 and day["profit"] <= -abs(stop_loss):
+                return False, f"当日亏损已达止损线 {-abs(stop_loss)} 魔力"
+            if take_profit > 0 and day["profit"] >= abs(take_profit):
+                return False, f"当日盈利已达止盈线 {abs(take_profit)} 魔力"
+            return True, ""
+
+    # -- 统计展示 -----------------------------------------------------------
+
+    def summary(self) -> dict[str, Any]:
+        """页面用的状态快照。"""
+        with self._lock:
+            threads = self._state["threads"]
+            by_status: dict[str, int] = {}
+            for item in threads.values():
+                key = str(item.get("status") or "unknown")
+                by_status[key] = by_status.get(key, 0) + 1
+            return {
+                "day": dict(self._state["day"]),
+                "totals": dict(self._state["totals"]),
+                "history_size": len(self._state["history"]),
+                "threads_total": len(threads),
+                "threads_by_status": by_status,
+                "pending_settle": len(self.pending_settle()),
+                "consecutive_failures": self._state["consecutive_failures"],
+                "last_error": self._state["last_error"],
+                "last_run_at": self._state["last_run_at"],
+                "updated_at": self._state["updated_at"],
+            }
+
+    def touch_run(self) -> None:
+        with self._lock:
+            self._state["last_run_at"] = _now_iso()
+
+
+__all__ = [
+    "CN_TZ",
+    "Store",
+    "ST_SEEN",
+    "ST_PARSED",
+    "ST_SUBMITTED",
+    "ST_SETTLED",
+    "ST_FAILED",
+    "STATE_VERSION",
+    "default_state",
+    "today_str",
+]

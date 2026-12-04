@@ -1,0 +1,1544 @@
+"""逮顺捉豹 —— MoviePilot V3 插件。
+
+站点：Sky（``hdsky.me``）骰子板块。本插件做三件事：
+
+1. **读**：抓列表页发现新帖，抓详情页取三颗骰子的点数与结算结果。
+2. **算**：把历史点数落盘，统计顺子 / 豹子的理论概率、实际频率、
+   当前遗漏与最大遗漏，并给出**期望收益为负**的量化提示。
+3. **提示**：默认只推送建议，不下注。只有同时打开 ``auto_bet`` 且
+   关闭 ``dry_run`` 才会真正回帖下注。
+
+设计红线
+--------
+* **不猜**。站点 DOM 没有任何样本可依，因此所有解析规则都是可配置
+  正则；匹配不上就抛 :class:`parsers.ParseError`，页面上写"解析失败"
+  并附原始片段，绝不返回看起来像样的假值。
+* **不赌**。骰子赔率对玩家是负期望（顺子返还率 86.67%、豹子 91.67%），
+  插件把这件事写在页面首屏与每条通知里，而不是包装成"稳赚策略"。
+* **零副作用导入**。模块导入期不建连接、不起任务、不读文件。
+* **零第三方依赖**。只用标准库与宿主自带依赖。
+
+宿主耦合点全部做了防御性导入：任何一处 API 在不同版本上缺失，插件
+仍然能加载，只是对应能力降级并记录警告，而不是整个插件炸掉。
+"""
+
+from __future__ import annotations
+
+import random
+import threading
+import time
+import traceback
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from . import dice, parsers, strategy
+from .client import (
+    AuthError,
+    NetworkError,
+    QuotaExceeded,
+    ResponseError,
+    SkyClient,
+    find_formhash,
+    mask,
+)
+from .store import (
+    ST_FAILED,
+    ST_PARSED,
+    ST_SEEN,
+    ST_SETTLED,
+    ST_SUBMITTED,
+    Store,
+)
+
+__version__ = "0.2.1"
+
+# --------------------------------------------------------------------------
+# 宿主 API 防御性导入
+#
+# V3 的插件基类与事件系统是硬依赖：缺了它们插件根本没法被识别，所以
+# 这两个用最直白的方式导入。其余（事件注册、定时任务、站点 Cookie）都
+# 可能因版本差异而缺失，一律降级。
+# --------------------------------------------------------------------------
+
+from app.plugins import _PluginBase  # noqa: E402
+
+try:  # 事件总线：缺了就不能注册命令，但插件本体照常工作
+    from app.sdk.events import EventType, eventmanager
+
+    _HAS_EVENTS = True
+except Exception:  # pragma: no cover - 仅在某些宿主版本触发
+    EventType = None  # type: ignore[assignment]
+    eventmanager = None  # type: ignore[assignment]
+    _HAS_EVENTS = False
+
+try:  # 定时任务触发器
+    from apscheduler.triggers.cron import CronTrigger
+
+    _HAS_CRON = True
+except Exception:  # pragma: no cover
+    CronTrigger = None  # type: ignore[assignment]
+    _HAS_CRON = False
+
+try:  # 站点 Cookie 读取入口（V3 的 sdk 里通常有）
+    from app.sdk.sites import SiteHelper as _SiteHelper  # type: ignore
+
+    _HAS_SITE_HELPER = True
+except Exception:  # pragma: no cover
+    try:
+        from app.sdk.site import SiteHelper as _SiteHelper  # type: ignore
+
+        _HAS_SITE_HELPER = True
+    except Exception:
+        _SiteHelper = None  # type: ignore[assignment]
+        _HAS_SITE_HELPER = False
+
+_CN_TZ = timezone(timedelta(hours=8))
+
+#: 连续解析失败达到此值即停止当日抓取。宁可停，也不要继续猜。
+DEFAULT_FAILURE_LIMIT = 5
+
+#: 单轮最多在详情页上花多少次请求。列表页只取 tid 很便宜，详情页贵。
+DEFAULT_MAX_THREADS_PER_ROUND = 20
+
+#: 单日请求上限默认值。20 秒一次、一天 12 小时也就两千出头。
+DEFAULT_MAX_REQUESTS_PER_DAY = 1200
+
+#: 首次启动要落盘的历史样本量。抓满后后续轮次只追加新增开奖，
+#: 不再重复扫历史帖；按单轮 20 条算，分批跨轮补齐，不会一轮卡住。
+DEFAULT_BOOTSTRAP_SIZE = 250
+MIN_BOOTSTRAP_SIZE = 200
+MAX_BOOTSTRAP_SIZE = 300
+
+
+def _now() -> datetime:
+    return datetime.now(_CN_TZ)
+
+
+def _fmt_dt(value: Any) -> str:
+    if not value:
+        return "-"
+    return str(value)
+
+
+def _as_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on", "y", "t"):
+        return True
+    if text in ("0", "false", "no", "off", "n", "f", ""):
+        return False
+    return default
+
+
+def _as_int(value: Any, default: int = 0, *, minimum: Optional[int] = None) -> int:
+    try:
+        result = int(str(value).strip())
+    except (TypeError, ValueError):
+        result = default
+    if minimum is not None and result < minimum:
+        result = minimum
+    return result
+
+
+def _as_float(value: Any, default: float = 0.0, *, minimum: Optional[float] = None) -> float:
+    try:
+        result = float(str(value).strip())
+    except (TypeError, ValueError):
+        result = default
+    if minimum is not None and result < minimum:
+        result = minimum
+    return result
+
+
+def _split_ints(value: Any) -> List[int]:
+    """把 "71,72,73" 或 [71, 72] 解析成正整数列表。"""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        items = list(value)
+    else:
+        items = str(value).replace("，", ",").replace(" ", ",").split(",")
+    out: List[int] = []
+    for item in items:
+        try:
+            num = int(str(item).strip())
+        except (TypeError, ValueError):
+            continue
+        if num > 0 and num not in out:
+            out.append(num)
+    return out
+
+
+try:
+    # 已核对 app/sdk/logging.py 全文：__all__ 只有 ["logger"]，没有 get_logger 工厂。
+    # 取不到就退化成静默，日志缺失不该让插件加载失败。
+    from app.sdk.logging import logger as _module_logger
+except Exception:  # pragma: no cover - 仅防御
+    _module_logger = None
+
+
+class _LoggerAdapter:
+    """把 ``SkyClient`` 需要的 ``logger.info/warning/...`` 桥接到主类的 ``_log``。
+
+    ``SkyClient`` 的构造参数要求一个带 ``debug/info/warning/error`` 四方法的对象，
+    而主类只有 ``_log(level, message)`` 这一个统一入口。这里做一层最小适配，
+    顺手把消息里的敏感串过一遍 ``client.mask``，避免 Cookie 顺着异常日志漏出去。
+    """
+
+    __slots__ = ("_sink",)
+
+    def __init__(self, sink: Callable[[str, str], None]) -> None:
+        self._sink = sink
+
+    def _emit(self, level: str, message: Any) -> None:
+        try:
+            self._sink(level, mask(str(message)))
+        except Exception:  # 日志绝不能反噬业务
+            pass
+
+    def debug(self, message: Any) -> None:
+        self._emit("debug", message)
+
+    def info(self, message: Any) -> None:
+        self._emit("info", message)
+
+    def warning(self, message: Any) -> None:
+        self._emit("warning", message)
+
+    def error(self, message: Any) -> None:
+        self._emit("error", message)
+
+
+def _register_action(func):
+    """条件注册插件动作事件。
+
+    宿主的事件总线用 ``handler.__qualname__`` 定位插件类与方法，
+    所以被装饰的必须是**类里的实名方法**，不能是闭包或 lambda：
+    这里只做转发并原样返回函数，保留原来的 qualname。
+
+    宿主没有事件总线时原样返回，命令功能降级为不可用但不影响主流程。
+    """
+    if not _HAS_EVENTS:
+        return func
+    try:
+        return eventmanager.register(EventType.PluginAction)(func)
+    except Exception:
+        # 注册失败不能让整个插件导入失败
+        return func
+
+
+class Sbzbjz(_PluginBase):
+    """逮顺捉豹主类。类名必须与插件 ID 的大小写形式完全一致。"""
+
+    # ---- 插件元信息（宿主从这些类属性读，不要改成实例属性） ----
+    plugin_name = "逮顺捉豹"
+    plugin_desc = (
+        "统计 Sky 骰子板块的顺子 / 豹子走势并推送下注建议。"
+        "默认只提示不下注；骰子赔率为负期望，请理性看待。"
+    )
+    plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/gambling.png"
+    plugin_version = __version__
+    plugin_author = "sbzbjz"
+    author_url = "https://github.com/"
+    plugin_config_prefix = "sbzbjz_"
+    plugin_order = 60
+    auth_level = 1
+
+    def __init__(self) -> None:
+        """只赋默认值。导入期零副作用：不建目录、不连网、不起线程。"""
+        super().__init__()
+
+        # ---- 开关类 ----
+        self._enabled = False
+        self._notify = True
+        self._only_notify = True
+        self._auto_bet = False
+        self._dry_run = True
+        self._mark_notice_read = False
+
+        # ---- 站点 / 抓取 ----
+        self._site_name = "hdsky"
+        self._base_url = "https://hdsky.me"
+        self._forumids: List[int] = [71]
+        self._thread_pattern = parsers.DEFAULT_THREAD_PATTERN
+        self._dice_pattern = parsers.DEFAULT_DICE_PATTERN
+        self._settle_pattern = parsers.DEFAULT_SETTLE_PATTERN
+        self._max_pages = 2
+        self._bootstrap_size = DEFAULT_BOOTSTRAP_SIZE
+        self._max_threads_per_round = DEFAULT_MAX_THREADS_PER_ROUND
+        self._max_requests_per_day = DEFAULT_MAX_REQUESTS_PER_DAY
+        self._min_interval = 10.0
+        self._max_interval = 30.0
+        self._timeout = 20.0
+        self._failure_limit = DEFAULT_FAILURE_LIMIT
+
+        # ---- 策略参数 ----
+        self._window = strategy.DEFAULT_WINDOW
+        self._min_sample = strategy.DEFAULT_MIN_SAMPLE
+        self._min_bet = strategy.DEFAULT_MIN_BET
+        self._max_bet = strategy.DEFAULT_MAX_BET
+        self._miss_threshold: Dict[str, int] = dict(strategy.DEFAULT_MISS_THRESHOLD)
+        self._plays: List[str] = [dice.SHUNZI, dice.BAOZI]
+
+        # ---- 风控 ----
+        self._max_bets_per_day = 0
+        self._max_stake_per_day = 0
+        self._stop_loss = 0
+        self._take_profit = 0
+
+        # ---- 调度 ----
+        self._cron = "*/30 * * * *"
+
+        # ---- 运行时对象（init_plugin 里建，stop_service 里释放） ----
+        self._store: Optional[Store] = None
+        self._client: Optional[SkyClient] = None
+        self._lock = threading.RLock()
+        self._running = False
+        self._stop_event = threading.Event()
+        self._bootstrap_thread: Optional[threading.Thread] = None
+        self._last_result: Dict[str, Any] = {}
+        self._last_error = ""
+        # 线程内临时缓存的 formhash：只存内存，stop_service 时清空
+        self._formhash_cache: Dict[int, str] = {}
+
+    # ======================================================================
+    # 生命周期
+    # ======================================================================
+
+    def init_plugin(self, config: Optional[dict] = None) -> None:
+        """可重复调用。先无条件停一次，保证不会出现两个实例在跑。"""
+        self.stop_service()
+
+        if config:
+            self._apply_config(config)
+
+        if not self._enabled:
+            self._log("info", "插件未启用，不初始化运行时资源")
+            return
+
+        try:
+            data_path = self.get_data_path()
+        except Exception as exc:  # 宿主 API 差异兜底
+            self._log("error", f"取数据目录失败：{exc}")
+            self._last_error = f"取数据目录失败：{exc}"
+            return
+
+        try:
+            self._store = Store(data_path)
+            self._store.load()
+        except Exception as exc:
+            self._log("error", f"状态文件加载失败：{exc}")
+            self._last_error = f"状态文件加载失败：{exc}"
+            self._store = None
+            return
+
+        self._client = SkyClient(
+            base_url=self._base_url,
+            cookie_provider=self._cookie_provider,
+            timeout=self._timeout,
+            min_interval=self._min_interval,
+            max_interval=self._max_interval,
+            daily_limit=self._max_requests_per_day,
+            on_request=self._on_request,
+            logger=_LoggerAdapter(self._log),
+        )
+
+        self._stop_event.clear()
+        self._log(
+            "info",
+            f"初始化完成：板块 {self._forumids or '未配置'}，"
+            f"参与 {'开启' if self._auto_bet else '关闭'}，"
+            f"演练模式 {'是' if self._dry_run else '否'}",
+        )
+        # 启动后立刻在后台分批补样本；抓满后自动退出，后续轮次只做增量
+        self._start_bootstrap_if_needed()
+
+    def stop_service(self) -> None:
+        """可重复安全。只置标志与断开引用，不抛异常。"""
+        try:
+            self._running = False
+            self._stop_event.set()
+        except Exception:
+            pass
+        try:
+            if self._store is not None:
+                self._store.save()
+        except Exception as exc:  # 落盘失败不该阻断卸载
+            try:
+                self._log("warning", f"停止时落盘失败：{exc}")
+            except Exception:
+                pass
+        self._client = None
+        self._store = None
+        try:
+            self._formhash_cache.clear()
+        except Exception:
+            pass
+
+    # ======================================================================
+    # 配置
+    # ======================================================================
+
+    def _apply_config(self, config: dict) -> None:
+        """把宿主播进来的扁平配置映射到实例字段。所有值都做类型兜底。"""
+        cfg = config or {}
+
+        self._enabled = _as_bool(cfg.get("enabled"), False)
+        self._notify = _as_bool(cfg.get("notify"), True)
+        self._only_notify = _as_bool(cfg.get("only_notify"), True)
+        self._auto_bet = _as_bool(cfg.get("auto_bet"), False)
+        self._dry_run = _as_bool(cfg.get("dry_run"), True)
+        self._mark_notice_read = _as_bool(cfg.get("mark_notice_read"), False)
+
+        self._site_name = str(cfg.get("site_name") or "hdsky").strip() or "hdsky"
+        base_url = str(cfg.get("base_url") or "https://hdsky.me").strip()
+        self._base_url = base_url.rstrip("/") or "https://hdsky.me"
+
+        forumids = _split_ints(cfg.get("forumids"))
+        self._forumids = forumids or [71]
+
+        self._thread_pattern = str(cfg.get("thread_pattern") or "").strip() or parsers.DEFAULT_THREAD_PATTERN
+        self._dice_pattern = str(cfg.get("dice_pattern") or "").strip() or parsers.DEFAULT_DICE_PATTERN
+        self._settle_pattern = str(cfg.get("settle_pattern") or "").strip() or parsers.DEFAULT_SETTLE_PATTERN
+
+        # 正则先编译一遍，写错了当场报出来，不要等到抓取时才炸
+        for label, pattern in (
+            ("帖子正则", self._thread_pattern),
+            ("骰子正则", self._dice_pattern),
+            ("结算正则", self._settle_pattern),
+        ):
+            try:
+                parsers.compile_pattern(pattern)
+            except ValueError as exc:
+                self._log("error", f"{label}无效，已回退默认值：{exc}")
+                if label == "帖子正则":
+                    self._thread_pattern = parsers.DEFAULT_THREAD_PATTERN
+                elif label == "骰子正则":
+                    self._dice_pattern = parsers.DEFAULT_DICE_PATTERN
+                else:
+                    self._settle_pattern = parsers.DEFAULT_SETTLE_PATTERN
+
+        self._max_pages = _as_int(cfg.get("max_pages"), 2, minimum=1)
+        self._max_pages = min(self._max_pages, 10)
+        # 样本量限制在 200-300，防止用户填 3000 把当日配额一次烧光
+        self._bootstrap_size = _as_int(
+            cfg.get("bootstrap_size"), DEFAULT_BOOTSTRAP_SIZE, minimum=MIN_BOOTSTRAP_SIZE
+        )
+        self._bootstrap_size = min(self._bootstrap_size, MAX_BOOTSTRAP_SIZE)
+        self._max_threads_per_round = _as_int(
+            cfg.get("max_threads_per_round"), DEFAULT_MAX_THREADS_PER_ROUND, minimum=1
+        )
+        self._max_threads_per_round = min(self._max_threads_per_round, 200)
+        self._max_requests_per_day = _as_int(
+            cfg.get("max_requests_per_day"), DEFAULT_MAX_REQUESTS_PER_DAY, minimum=0
+        )
+        self._min_interval = _as_float(cfg.get("min_interval"), 10.0, minimum=3.0)
+        self._max_interval = _as_float(cfg.get("max_interval"), 30.0, minimum=3.0)
+        if self._max_interval < self._min_interval:
+            self._min_interval, self._max_interval = self._max_interval, self._min_interval
+        self._timeout = _as_float(cfg.get("timeout"), 20.0, minimum=5.0)
+        self._failure_limit = _as_int(cfg.get("failure_limit"), DEFAULT_FAILURE_LIMIT, minimum=1)
+
+        self._window = _as_int(cfg.get("window"), strategy.DEFAULT_WINDOW, minimum=20)
+        self._min_sample = _as_int(
+            cfg.get("min_sample"), strategy.DEFAULT_MIN_SAMPLE, minimum=20
+        )
+        self._min_bet = _as_int(cfg.get("min_bet"), strategy.DEFAULT_MIN_BET, minimum=1)
+        self._max_bet = _as_int(cfg.get("max_bet"), strategy.DEFAULT_MAX_BET, minimum=1)
+        if self._max_bet < self._min_bet:
+            self._min_bet, self._max_bet = self._max_bet, self._min_bet
+
+        threshold = cfg.get("miss_threshold")
+        if isinstance(threshold, str) and threshold.strip():
+            parsed: Dict[str, int] = {}
+            for part in threshold.replace("，", ",").split(","):
+                if ":" not in part and "=" not in part:
+                    continue
+                key, _, raw = part.replace("=", ":").partition(":")
+                key = key.strip()
+                if key in (dice.SHUNZI, dice.BAOZI):
+                    parsed[key] = _as_int(raw, strategy.DEFAULT_MISS_THRESHOLD[key], minimum=1)
+            if parsed:
+                self._miss_threshold = {**strategy.DEFAULT_MISS_THRESHOLD, **parsed}
+        elif isinstance(threshold, dict):
+            merged = dict(strategy.DEFAULT_MISS_THRESHOLD)
+            for key in (dice.SHUNZI, dice.BAOZI):
+                if key in threshold:
+                    merged[key] = _as_int(threshold[key], merged[key], minimum=1)
+            self._miss_threshold = merged
+
+        plays = cfg.get("plays")
+        if isinstance(plays, (list, tuple)):
+            picked = [p for p in plays if p in (dice.SHUNZI, dice.BAOZI)]
+            self._plays = picked or [dice.SHUNZI, dice.BAOZI]
+
+        self._max_bets_per_day = _as_int(cfg.get("max_bets_per_day"), 0, minimum=0)
+        self._max_stake_per_day = _as_int(cfg.get("max_stake_per_day"), 0, minimum=0)
+        self._stop_loss = _as_int(cfg.get("stop_loss"), 0, minimum=0)
+        self._take_profit = _as_int(cfg.get("take_profit"), 0, minimum=0)
+
+        cron = str(cfg.get("cron") or "").strip()
+        self._cron = cron or "*/30 * * * *"
+
+    # ------------------------------------------------------------------
+    # 日志出口与宿主回调
+    # ------------------------------------------------------------------
+    def _log(self, level: str, message: str) -> None:
+        """统一日志出口，任何异常都不许冒泡。
+
+        宿主各版本的 ``self.logger`` 行为不一致（有的版本压根没有这个属性），
+        因此先试实例属性，再退模块级 logger，都拿不到就静默丢弃。
+        """
+        sink = None
+        try:
+            sink = getattr(self, "logger", None)
+        except Exception:
+            sink = None
+        if sink is None:
+            sink = _module_logger
+        if sink is None:
+            return
+        try:
+            emit = getattr(sink, str(level).lower(), None)
+            if not callable(emit):
+                emit = getattr(sink, "info", None)
+            if callable(emit):
+                emit(f"[{self.plugin_name}] {message}")
+        except Exception:
+            return
+
+    def _cookie_provider(self) -> Optional[str]:
+        """从宿主站点管理里**函数式**取 Cookie。
+
+        红线：不落盘、不进配置、不写日志、不进源码。每次现取，取不到就返回
+        ``None``，由调用方降级为"只提示"。站点辅助模块的 API 在宿主各版本
+        里位置与形态都不同，所以这里逐层探测，任何一层失败都只是降级。
+        """
+        if not _HAS_SITE_HELPER or _SiteHelper is None:
+            self._log("warning", "宿主未提供站点辅助模块，读不到 Cookie，自动下注不可用")
+            return None
+
+        name = str(self._site_name or "").strip()
+        if not name:
+            self._log("warning", "未配置站点名，读不到 Cookie")
+            return None
+
+        site = None
+        try:
+            getter = getattr(_SiteHelper, "get_site", None)
+            if callable(getter):
+                site = getter(name)
+            else:
+                lister = getattr(_SiteHelper, "get_sites", None)
+                for item in (lister() if callable(lister) else None) or []:
+                    if getattr(item, "name", None) == name:
+                        site = item
+                        break
+        except Exception as exc:
+            self._log("warning", f"读取站点 {name} 失败：{exc}")
+            return None
+
+        cookie = ""
+        if site is not None:
+            for attr_name in ("get_cookie", "cookie"):
+                try:
+                    attr = getattr(site, attr_name, None)
+                    cookie = attr() if callable(attr) else (attr or "")
+                except Exception:
+                    cookie = ""
+                if cookie:
+                    break
+
+        if not cookie:
+            try:
+                helper_cookie = getattr(_SiteHelper, "get_cookie", None)
+                if callable(helper_cookie):
+                    cookie = helper_cookie(name) or ""
+            except Exception:
+                cookie = ""
+
+        if not cookie:
+            self._log("warning", f"站点 {name} 的 Cookie 为空，请在站点管理里重新登录")
+            return None
+
+        return str(cookie)
+
+    def _on_request(self, url: str, status: int, elapsed: float) -> None:
+        """client 每发一次请求回调一次，用于统计当日请求数。"""
+        store = self._store
+        if store is None:
+            return
+        try:
+            store.record_request()
+        except Exception as exc:
+            self._log("warning", f"记录请求数失败：{exc}")
+            return
+        try:
+            self._log("debug", f"请求 {mask(url)} -> {status}（{elapsed:.1f}s）")
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # 宿主契约：状态与配置表单
+    # ------------------------------------------------------------------
+    def get_state(self) -> Tuple[bool, str]:
+        """返回 (是否可用, 中文说明)。说明要能直接贴给用户看。"""
+        if not self._enabled:
+            return False, "插件未启用"
+        if not str(self._site_name or "").strip():
+            return False, "未配置站点名"
+        if not str(self._base_url or "").startswith("http"):
+            return False, "站点地址无效，应以 http(s):// 开头"
+        if not self._forumids:
+            return False, "未配置板块 ID"
+        if self._store is None:
+            return False, "数据未初始化，请重新保存一次插件配置"
+        wants_bet = (
+            self._auto_bet
+            and not self._only_notify
+            and not self._dry_run
+        )
+        if wants_bet and self._cookie_provider() is None:
+            return True, "运行中（自动下注已降级为只提示：读不到站点 Cookie）"
+        return True, "运行中"
+
+    def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
+        """配置表单。每个 ``id`` 必须与 :meth:`_apply_config` 读取的 key 完全一致。"""
+        threshold_text = ",".join(
+            f"{key}:{self._miss_threshold.get(key, strategy.DEFAULT_MISS_THRESHOLD[key])}"
+            for key in (dice.SHUNZI, dice.BAOZI)
+        )
+        form: List[dict] = [
+            # ---- 总开关 ----
+            {
+                "id": "enabled",
+                "title": "启用插件",
+                "type": "switch",
+                "default": self._enabled,
+                "tooltip": "关闭后不再定时抓取，也不推送任何消息",
+            },
+            {
+                "id": "notify",
+                "title": "发送通知",
+                "type": "switch",
+                "default": self._notify,
+                "tooltip": "每轮分析结果通过宿主消息通道推送",
+            },
+            {
+                "id": "only_notify",
+                "title": "只提示不下注",
+                "type": "switch",
+                "default": self._only_notify,
+                "tooltip": "总开关。打开后无论下面怎么配都不会回帖下注",
+            },
+            {
+                "id": "auto_bet",
+                "title": "允许自动下注",
+                "type": "switch",
+                "default": self._auto_bet,
+                "tooltip": f"默认关闭。{strategy.MARKET_BAN_NOTE}",
+            },
+            {
+                "id": "dry_run",
+                "title": "演练模式",
+                "type": "switch",
+                "default": self._dry_run,
+                "tooltip": "打开时只走完整流程但不真正回帖，用于验证解析与策略",
+            },
+            {
+                "id": "mark_notice_read",
+                "title": "回帖后标记已读",
+                "type": "switch",
+                "default": self._mark_notice_read,
+                "tooltip": "把已处理的帖子标为已读，减少重复扫到旧帖",
+            },
+            # ---- 站点 ----
+            {
+                "id": "site_name",
+                "title": "站点名称",
+                "type": "text",
+                "default": self._site_name,
+                "placeholder": "hdsky",
+                "tooltip": "必须与宿主站点管理里的名称一致，Cookie 从这里取",
+            },
+            {
+                "id": "base_url",
+                "title": "站点地址",
+                "type": "text",
+                "default": self._base_url,
+                "placeholder": "https://hdsky.me",
+                "tooltip": "不含结尾斜杠",
+            },
+            {
+                "id": "forumids",
+                "title": "板块 ID",
+                "type": "text",
+                "default": ",".join(str(i) for i in self._forumids),
+                "placeholder": "71",
+                "tooltip": "多个用英文逗号分隔",
+            },
+            # ---- 解析规则（必须可配，不猜 DOM）----
+            {
+                "id": "thread_pattern",
+                "title": "帖子链接正则",
+                "type": "text",
+                "default": self._thread_pattern,
+                "tooltip": "从列表页提取 tid；写错会回退默认值并记错误日志",
+            },
+            {
+                "id": "dice_pattern",
+                "title": "骰子点数正则",
+                "type": "text",
+                "default": self._dice_pattern,
+                "tooltip": "必须能抓到三个 1-6 的点数，抓不到就报解析失败",
+            },
+            {
+                "id": "settle_pattern",
+                "title": "结算结果正则",
+                "type": "text",
+                "default": self._settle_pattern,
+                "tooltip": "抓输赢原文，用于统计真实盈亏",
+            },
+            # ---- 抓取节奏 ----
+            {
+                "id": "bootstrap_size",
+                "title": "首次样本量",
+                "type": "number",
+                "default": self._bootstrap_size,
+                "tooltip": (
+                    "200-300。首次启动分批抓满这些历史开奖并落盘；"
+                    "之后每轮只追加新增开奖，不再重复读历史"
+                ),
+            },
+            {
+                "id": "max_pages",
+                "title": "列表页最多翻页",
+                "type": "number",
+                "default": self._max_pages,
+                "tooltip": "上限 10，越大越容易被风控",
+            },
+            {
+                "id": "max_threads_per_round",
+                "title": "每轮最多抓详情页",
+                "type": "number",
+                "default": self._max_threads_per_round,
+                "tooltip": "上限 200。按 10-30 秒间隔算，20 条约需 3-10 分钟",
+            },
+            {
+                "id": "max_requests_per_day",
+                "title": "每日请求上限",
+                "type": "number",
+                "default": self._max_requests_per_day,
+                "tooltip": "0 表示不限。达到上限当日停止",
+            },
+            {
+                "id": "min_interval",
+                "title": "最小请求间隔（秒）",
+                "type": "number",
+                "default": self._min_interval,
+                "tooltip": "不得小于 3 秒",
+            },
+            {
+                "id": "max_interval",
+                "title": "最大请求间隔（秒）",
+                "type": "number",
+                "default": self._max_interval,
+                "tooltip": "实际间隔在最小与最大之间随机，且规避整分秒",
+            },
+            {
+                "id": "timeout",
+                "title": "请求超时（秒）",
+                "type": "number",
+                "default": self._timeout,
+                "tooltip": "不得小于 5 秒",
+            },
+            {
+                "id": "failure_limit",
+                "title": "连续失败上限",
+                "type": "number",
+                "default": self._failure_limit,
+                "tooltip": "连续解析或网络失败达到该值即当日停止，避免瞎跑",
+            },
+            # ---- 策略 ----
+            {
+                "id": "window",
+                "title": "统计窗口（期）",
+                "type": "number",
+                "default": self._window,
+                "tooltip": "只统计最近 N 期，不得小于 20",
+            },
+            {
+                "id": "min_sample",
+                "title": "出手最小样本（期）",
+                "type": "number",
+                "default": self._min_sample,
+                "tooltip": "窗口内样本不足此值一律不出手，避免拿薄样本当信号；不得小于 20",
+            },
+            {
+                "id": "plays",
+                "title": "参与玩法",
+                "type": "select",
+                "default": list(self._plays),
+                "options": [
+                    {"title": "顺子", "value": dice.SHUNZI},
+                    {"title": "豹子", "value": dice.BAOZI},
+                ],
+                "multiple": True,
+                "tooltip": "两种玩法都是负期望，豹子返还率略高",
+            },
+            {
+                "id": "miss_threshold",
+                "title": "遗漏阈值",
+                "type": "text",
+                "default": threshold_text,
+                "placeholder": "顺子:8,豹子:35",
+                "tooltip": (
+                    "连续遗漏达到阈值才出手；留空则按平均等待期推导（顺子 8、豹子 35）。"
+                    "格式 玩法:期数，逗号分隔"
+                ),
+            },
+            {
+                "id": "min_bet",
+                "title": "单注下限",
+                "type": "number",
+                "default": self._min_bet,
+                "tooltip": "单位与站点一致",
+            },
+            {
+                "id": "max_bet",
+                "title": "单注上限",
+                "type": "number",
+                "default": self._max_bet,
+                "tooltip": "小于下限时自动交换",
+            },
+            # ---- 风控（0 = 不限）----
+            {
+                "id": "max_bets_per_day",
+                "title": "每日最多下注次数",
+                "type": "number",
+                "default": self._max_bets_per_day,
+                "tooltip": "0 表示不限",
+            },
+            {
+                "id": "max_stake_per_day",
+                "title": "每日投入上限",
+                "type": "number",
+                "default": self._max_stake_per_day,
+                "tooltip": "0 表示不限",
+            },
+            {
+                "id": "stop_loss",
+                "title": "止损（当日亏损）",
+                "type": "number",
+                "default": self._stop_loss,
+                "tooltip": "0 表示不启用。触发后当日停止，次日恢复",
+            },
+            {
+                "id": "take_profit",
+                "title": "止盈（当日盈利）",
+                "type": "number",
+                "default": self._take_profit,
+                "tooltip": "0 表示不启用。触发后当日停止，次日恢复",
+            },
+            # ---- 调度 ----
+            {
+                "id": "cron",
+                "title": "执行周期",
+                "type": "text",
+                "default": self._cron,
+                "placeholder": "*/30 * * * *",
+                "tooltip": "标准 5 段 cron 表达式",
+            },
+        ]
+
+        default: Dict[str, Any] = {
+            "enabled": self._enabled,
+            "notify": self._notify,
+            "only_notify": self._only_notify,
+            "auto_bet": self._auto_bet,
+            "dry_run": self._dry_run,
+            "mark_notice_read": self._mark_notice_read,
+            "site_name": self._site_name,
+            "base_url": self._base_url,
+            "forumids": ",".join(str(i) for i in self._forumids),
+            "thread_pattern": self._thread_pattern,
+            "dice_pattern": self._dice_pattern,
+            "settle_pattern": self._settle_pattern,
+            "bootstrap_size": self._bootstrap_size,
+            "max_pages": self._max_pages,
+            "max_threads_per_round": self._max_threads_per_round,
+            "max_requests_per_day": self._max_requests_per_day,
+            "min_interval": self._min_interval,
+            "max_interval": self._max_interval,
+            "timeout": self._timeout,
+            "failure_limit": self._failure_limit,
+            "window": self._window,
+            "min_sample": self._min_sample,
+            "plays": list(self._plays),
+            "miss_threshold": threshold_text,
+            "min_bet": self._min_bet,
+            "max_bet": self._max_bet,
+            "max_bets_per_day": self._max_bets_per_day,
+            "max_stake_per_day": self._max_stake_per_day,
+            "stop_loss": self._stop_loss,
+            "take_profit": self._take_profit,
+            "cron": self._cron,
+        }
+        return form, default
+
+    # ======================================================================
+    # 页面 / API / 定时 / 命令
+    # ======================================================================
+
+    @staticmethod
+    def _card(title: str, bodies: List[dict]) -> dict:
+        """拼一张 Vuetify 卡片，避免页面代码里重复写组件骨架。"""
+        return {
+            "component": "VCard",
+            "props": {"variant": "tonal", "class": "mb-4"},
+            "content": [
+                {
+                    "component": "VCardTitle",
+                    "props": {"class": "text-subtitle-1"},
+                    "text": title,
+                }
+            ]
+            + list(bodies),
+        }
+
+    def get_page(self) -> Tuple[List[dict], Dict[str, Any]]:
+        """详情页面。
+
+        只展示已经落盘的事实与概率常识；`current_miss` 明确标注为
+        「已经遗漏多少期」，不写成「还差多少期会出」。
+        """
+        import html as _html
+
+        try:
+            history = self._store.history() if self._store is not None else []
+        except Exception:
+            history = []
+        try:
+            summary = strategy.summarize(history, self._window)
+            state = self._store.summary() if self._store is not None else {}
+        except Exception as exc:
+            self._log("warning", f"页面数据读取失败：{exc}")
+            summary = strategy.summarize([], self._window)
+            state = {}
+
+        day = state.get("day") or {}
+        totals = state.get("totals") or {}
+        last = self._last_result or {}
+
+        stat_rows = ""
+        for key in (dice.SHUNZI, dice.BAOZI):
+            row = (summary.get("stats") or {}).get(key) or {}
+            stat_rows += (
+                "<tr><td>{name}</td><td>{total}</td><td>{hits}</td>"
+                "<td>{rate:.2f}%</td><td>{theory:.2f}%</td>"
+                "<td>{cur}</td><td>{mx}</td></tr>"
+            ).format(
+                name=_html.escape(str(row.get("name") or "")),
+                total=int(row.get("total") or 0),
+                hits=int(row.get("hits") or 0),
+                rate=float(row.get("rate") or 0) * 100,
+                theory=float(row.get("theory") or 0) * 100,
+                cur=int(row.get("current_miss") or 0),
+                mx=int(row.get("max_miss") or 0),
+            )
+        stat_table = (
+            '<table style="width:100%;border-collapse:collapse;font-size:13px">'
+            "<thead><tr><th>玩法</th><th>样本</th><th>命中</th><th>实际命中率</th>"
+            "<th>理论概率</th><th>当前遗漏</th><th>最大遗漏</th></tr></thead>"
+            f"<tbody>{stat_rows}</tbody></table>"
+        )
+
+        rate_rows = ""
+        for row in summary.get("table") or []:
+            rate_rows += (
+                "<tr><td>{play}</td><td>{hits}</td><td>{prob}</td>"
+                "<td>{payout}</td><td>{fair}</td><td>{rr}</td><td>{edge}</td></tr>"
+            ).format(
+                play=_html.escape(str(row.get("play") or "")),
+                hits=_html.escape(str(row.get("hits") or "")),
+                prob=_html.escape(str(row.get("prob") or "")),
+                payout=_html.escape(str(row.get("payout") or "")),
+                fair=_html.escape(str(row.get("fair") or "")),
+                rr=_html.escape(str(row.get("return_rate") or "")),
+                edge=_html.escape(str(row.get("house_edge") or "")),
+            )
+        rate_table = (
+            '<table style="width:100%;border-collapse:collapse;font-size:13px">'
+            "<thead><tr><th>玩法</th><th>中奖组合</th><th>概率</th><th>赔率</th>"
+            "<th>公平赔率</th><th>返还率</th><th>庄家优势</th></tr></thead>"
+            f"<tbody>{rate_rows}</tbody></table>"
+        )
+
+        recent_items = ""
+        for rec in history[:10]:
+            roll = rec.get("roll") or []
+            recent_items += "<li>{} | {} | {}</li>".format(
+                _html.escape(str(rec.get("tid") or "")),
+                _html.escape(str(rec.get("at") or rec.get("time") or "")),
+                _html.escape(str(list(roll) if roll else rec.get("play") or "")),
+            )
+        recent_items = (
+            f"<ul style=\"font-size:13px\">{recent_items}</ul>"
+            if recent_items
+            else "<div>暂无开奖记录</div>"
+        )
+
+        notice = str(last.get("notice") or self._last_error or "本轮还没有执行记录")
+        elements = [
+            self._card(
+                "运行状态",
+                [
+                    {
+                        "component": "VCardText",
+                        "html": (
+                            "<div>状态：{}</div>"
+                            "<div>最近一轮：{}</div>"
+                            "<div>结果：{}</div>"
+                            "<div>当日：{} 笔 / 投入 {} 魔力 / 盈亏 {:+d} 魔力</div>"
+                            "<div>累计：{} 笔 / 盈亏 {:+d} 魔力</div>"
+                            "<div>样本：{} / {} 条（首次补齐进度）</div>"
+                        ).format(
+                            _html.escape(
+                                "运行中" if (self._store is not None and self._enabled) else "未就绪"
+                            ),
+                            _html.escape(str(last.get("finished_at") or "尚未执行")),
+                            _html.escape(str(last.get("message") or "无")),
+                            int(day.get("bets") or 0),
+                            int(day.get("staked") or 0),
+                            int(day.get("profit") or 0),
+                            int(totals.get("bets") or 0),
+                            int(totals.get("profit") or 0),
+                            int(len(history)),
+                            int(self._bootstrap_size),
+                        ),
+                    }
+                ],
+            ),
+            self._card(
+                "最近一轮建议",
+                [{"component": "VCardText", "text": notice}],
+            ),
+            self._card(
+                f"命中统计（样本 {int(summary.get('sample_size') or 0)} 期 · "
+                f"{_html.escape(str(summary.get('sample_hint') or ''))}）",
+                [{"component": "VCardText", "html": stat_table}],
+            ),
+            self._card(
+                "返还率对照（这张表才是决策依据）",
+                [{"component": "VCardText", "html": rate_table}],
+            ),
+            self._card(
+                "最近开奖",
+                [{"component": "VCardText", "html": recent_items}],
+            ),
+            self._card(
+                "风险声明",
+                [
+                    {
+                        "component": "VCardText",
+                        "text": f"{summary.get('disclaimer') or ''}\n\n{summary.get('ban_note') or ''}",
+                    }
+                ],
+            ),
+        ]
+        return elements, {
+            "sample_size": int(summary.get("sample_size") or 0),
+            "last_message": str(last.get("message") or ""),
+            "updated_at": str(state.get("updated_at") or ""),
+        }
+
+    def get_api(self) -> List[dict]:
+        """只读接口为主；手动触发接口也不直接下注，只生成建议。"""
+        return [
+            {
+                "path": "/status",
+                "endpoint": self.api_status,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "运行状态与当日风控快照",
+            },
+            {
+                "path": "/history",
+                "endpoint": self.api_history,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "最近的开奖记录（最新在前）",
+            },
+            {
+                "path": "/stats",
+                "endpoint": self.api_stats,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "命中统计与返还率对照",
+            },
+            {
+                "path": "/run",
+                "endpoint": self.api_run,
+                "methods": ["POST"],
+                "auth": "apikey",
+                "summary": "触发一轮采集与建议（不会绕过风控开关）",
+            },
+        ]
+
+    def api_status(self) -> Dict[str, Any]:
+        try:
+            state = self._store.summary() if self._store is not None else {}
+        except Exception as exc:
+            return {"success": False, "message": str(exc), "data": {}}
+        return {
+            "success": True,
+            "message": "",
+            "data": {
+                "state": self.get_state(),
+                "enabled": self._enabled,
+                "only_notify": self._only_notify,
+                "auto_bet": self._auto_bet,
+                "dry_run": self._dry_run,
+                "day": state.get("day") or {},
+                "totals": state.get("totals") or {},
+                "consecutive_failures": state.get("consecutive_failures") or 0,
+                "last_error": state.get("last_error") or self._last_error,
+                "last_result": self._last_result,
+            },
+        }
+
+    def api_history(self) -> Dict[str, Any]:
+        try:
+            history = self._store.history() if self._store is not None else []
+        except Exception as exc:
+            return {"success": False, "message": str(exc), "data": []}
+        return {"success": True, "message": "", "data": history[: self._window or 800]}
+
+    def api_stats(self) -> Dict[str, Any]:
+        try:
+            history = self._store.history() if self._store is not None else []
+        except Exception:
+            history = []
+        return {
+            "success": True,
+            "message": "",
+            "data": strategy.summarize(history, self._window),
+        }
+
+    def api_run(self) -> Dict[str, Any]:
+        """异步触发，避免 HTTP 请求被限速等待阻塞到超时。"""
+        with self._lock:
+            busy = self._running
+        if busy:
+            return {"success": False, "message": "上一轮尚未结束", "data": {}}
+        threading.Thread(
+            target=self._run_round, kwargs={"trigger": "api"}, daemon=True
+        ).start()
+        return {"success": True, "message": "已触发一轮，结果请查 /status", "data": {}}
+
+    def get_service(self) -> List[dict]:
+        """注册公共定时任务；宿主没有 APScheduler 时静默降级。"""
+        if not self._enabled or not self._cron:
+            return []
+        if not _HAS_CRON:
+            self._log("warning", "宿主未提供 CronTrigger，定时服务未注册")
+            return []
+        trigger = None
+        try:
+            trigger = CronTrigger.from_crontab(self._cron, timezone=_CN_TZ)
+        except Exception:
+            try:
+                trigger = CronTrigger.from_crontab(self._cron)
+            except Exception as exc:
+                self._log("error", f"cron 表达式无效（{self._cron}）：{exc}")
+                return []
+        return [
+            {
+                "id": "SbzbjzTimer",
+                "name": "逮顺捉豹 定时采集与建议",
+                "trigger": trigger,
+                "func": self._run_round,
+                "kwargs": {},
+            }
+        ]
+
+    def get_command(self) -> List[dict]:
+        if not _HAS_EVENTS:
+            return []
+        return [
+            {
+                "cmd": "/sbzbjz",
+                "event": EventType.PluginAction,
+                "desc": "逮顺捉豹：立即执行一轮采集与建议",
+                "category": "站点",
+                "data": {"action": "run_round"},
+            }
+        ]
+
+    @_register_action
+    def run_command(self, event) -> None:
+        """响应 ``/sbzbjz``。**必须**校验 action，否则会响应别的插件的命令。"""
+        try:
+            data = getattr(event, "event_data", None) or {}
+            if not isinstance(data, dict) or data.get("action") != "run_round":
+                return
+            if not self._enabled or self._store is None:
+                return
+            threading.Thread(
+                target=self._run_round, kwargs={"trigger": "command"}, daemon=True
+            ).start()
+        except Exception as exc:
+            self._log("warning", f"命令处理失败：{exc}")
+
+    # ======================================================================
+    # 主循环
+    # ======================================================================
+
+    def _start_bootstrap_if_needed(self) -> None:
+        """插件启动后后台补样本；已抓满或已有线程在跑就不重复起。"""
+        if not self._enabled or self._store is None:
+            return
+        try:
+            if len(self._store.history()) >= int(self._bootstrap_size):
+                return
+        except Exception:
+            return
+        with self._lock:
+            if self._bootstrap_thread is not None and self._bootstrap_thread.is_alive():
+                return
+            self._bootstrap_thread = threading.Thread(
+                target=self._bootstrap_worker,
+                name="sbzbjz-bootstrap",
+                daemon=True,
+            )
+            self._bootstrap_thread.start()
+
+    def _bootstrap_worker(self) -> None:
+        """连续调用轻量轮次直到样本补齐。任一失败或无新帖即停，交给 cron。"""
+        self._log("info", "后台样本补齐启动")
+        while not self._stop_event.is_set() and self._enabled and self._store is not None:
+            try:
+                if len(self._store.history()) >= int(self._bootstrap_size):
+                    break
+            except Exception:
+                break
+            result = self._run_round("bootstrap")
+            if not result.get("ok") or int(result.get("new_records") or 0) <= 0:
+                break
+        self._log("info", "后台样本补齐结束（或已交由定时轮次继续）")
+
+    def _can_bet(self) -> Tuple[bool, str]:
+        """四道总闸，任何一道不开都只提示不下注。"""
+        if self._only_notify:
+            return False, "只提示不下注已打开"
+        if not self._auto_bet:
+            return False, "未开启自动下注"
+        if self._dry_run:
+            return False, "演练模式，未真正回帖"
+        if self._cookie_provider() is None:
+            return False, "读不到站点 Cookie"
+        return True, ""
+
+    def _finish(self, out: Dict[str, Any], ok: bool, message: str) -> Dict[str, Any]:
+        out["ok"] = bool(ok)
+        out["message"] = str(message)
+        out["finished_at"] = _fmt_dt(_now())
+        self._last_result = out
+        self._last_error = "" if ok else str(message)
+        self._log(
+            "info" if ok else "warning",
+            "轮次结束：{}（扫描 {}，新增 {}，结算 {})".format(
+                message,
+                out.get("scanned", 0),
+                out.get("new_records", 0),
+                out.get("settled", 0),
+            ),
+        )
+        return out
+
+    def _discover_tids(self, pages: int | None = None) -> List[int]:
+        """列表页只负责发现 tid，绝不在这里解析骰子。
+
+        首次补样本时会临时多翻几页；平时只翻配置页数，省请求。
+        """
+        ordered: List[int] = []
+        seen: set[int] = set()
+        page_limit = max(1, int(pages if pages is not None else self._max_pages))
+        for forumid in self._forumids:
+            for page in range(1, page_limit + 1):
+                try:
+                    raw = self._client.fetch_list(int(forumid), page)
+                except Exception as exc:
+                    self._log("warning", f"板块 {forumid} 第 {page} 页抓取失败：{exc}")
+                    break
+                try:
+                    tids = parsers.extract_tids(raw, self._thread_pattern)
+                except parsers.ParseError as exc:
+                    self._log("warning", f"板块 {forumid} 第 {page} 页 tid 解析失败：{exc}")
+                    continue
+                for tid in tids:
+                    if tid not in seen:
+                        seen.add(tid)
+                        ordered.append(tid)
+        return ordered
+
+    def _settle_pending(self) -> int:
+        """结算已下注但还没开奖的帖子。只认解析器给出的硬结果。"""
+        settled = 0
+        for item in self._store.pending_settle():
+            tid = int(item.get("tid") or 0)
+            if tid <= 0:
+                continue
+            try:
+                raw = self._client.fetch_thread(tid, forumid=self._forumids[0])
+            except Exception as exc:
+                self._store.record_error(f"结算轮询失败 tid={tid}: {exc}")
+                self._log("warning", f"帖子 {tid} 结算轮询失败：{exc}")
+                continue
+            result = parsers.try_extract_settle(raw, self._settle_pattern)
+            if result is None:
+                continue
+            # record_settle 内部会同步 day/totals 并把线程置为 ST_SETTLED
+            self._store.record_settle(tid, result[0], result[1])
+            settled += 1
+            self._log("info", f"帖子 {tid} 已结算：{result[0]} {result[1]} 魔力")
+        return settled
+
+    def _scan_thread(self, tid: int, out: Dict[str, Any]) -> None:
+        """详情页解析：formhash、骰子、结算。解析失败只记错误，不猜值。"""
+        try:
+            raw = self._client.fetch_thread(tid, forumid=self._forumids[0])
+        except Exception as exc:
+            self._store.record_error(f"详情页抓取失败 tid={tid}: {exc}")
+            self._log("warning", f"帖子 {tid} 抓取失败：{exc}")
+            return
+
+        formhash = find_formhash(raw)
+        if formhash:
+            self._formhash_cache[tid] = formhash
+
+        settle = parsers.try_extract_settle(raw, self._settle_pattern)
+        if settle is not None and self._store.thread_status(tid) == ST_SUBMITTED:
+            self._store.record_settle(tid, settle[0], settle[1])
+            out["settled"] = int(out.get("settled") or 0) + 1
+
+        try:
+            roll = parsers.extract_roll(raw, self._dice_pattern)
+        except parsers.ParseError as exc:
+            self._store.upsert_thread(tid, status=ST_SEEN, parse_error=str(exc)[:200])
+            self._store.record_error(f"骰子解析失败 tid={tid}: {exc}")
+            self._log("warning", f"帖子 {tid} 骰子解析失败：{exc}")
+            return
+
+        play = dice.classify(roll)
+        if self._store.add_history(tid, roll, play, at=_fmt_dt(_now())):
+            out["new_records"] = int(out.get("new_records") or 0) + 1
+        if self._store.thread_status(tid) in (None, ST_SEEN):
+            self._store.upsert_thread(tid, status=ST_PARSED, roll=list(roll), play=play)
+
+    def _run_round(self, trigger: str = "manual") -> Dict[str, Any]:
+        """一轮完整流程。可被 cron / API / 命令调用，互斥且可重复进入。"""
+        out: Dict[str, Any] = {
+            "trigger": trigger,
+            "started_at": _fmt_dt(_now()),
+            "scanned": 0,
+            "new_records": 0,
+            "settled": 0,
+            "action": strategy.ACTION_SKIP,
+            "bets": [],
+            "notice": "",
+        }
+        with self._lock:
+            if self._running:
+                return self._finish(out, False, "上一轮尚未结束，本轮跳过")
+            self._running = True
+
+        try:
+            if not self._enabled:
+                return self._finish(out, False, "插件未启用")
+            if self._store is None or self._client is None:
+                return self._finish(out, False, "数据或网络客户端未初始化，请重新保存配置")
+
+            if self._store.roll_day():
+                self._log("info", "跨日：当日统计已重置")
+                if self._client.daily_count:
+                    self._client.reset_daily()
+
+            ok, reason = self._store.check_risk(
+                max_bets_per_day=self._max_bets_per_day,
+                max_stake_per_day=self._max_stake_per_day,
+                stop_loss=self._stop_loss,
+                take_profit=self._take_profit,
+                max_requests_per_day=self._max_requests_per_day,
+            )
+            if not ok:
+                return self._finish(out, False, reason)
+
+            out["settled"] = self._settle_pending()
+
+            # ---- 样本策略：首次补齐后只做增量 ----
+            # 首轮起每轮分批抓满 bootstrap_size 条历史开奖并落盘；
+            # 抓满后列表页仍翻（很便宜），但详情页只给从未见过的 tid，
+            # 已 parsed/settled/submitted 的老帖一律不再请求。
+            have = len(self._store.history())
+            bootstrapping = have < int(self._bootstrap_size)
+            remaining = max(0, int(self._bootstrap_size) - have)
+            per_round = max(0, int(self._max_threads_per_round))
+            budget = min(per_round, remaining) if bootstrapping else per_round
+            page_limit = max(int(self._max_pages), 20) if bootstrapping else int(self._max_pages)
+            out["bootstrapping"] = bootstrapping
+            out["sample_size"] = have
+
+            tids = self._discover_tids(page_limit)
+            fresh = [tid for tid in tids if self._store.thread_status(tid) is None]
+            # 顺序随机，降低被识别为固定脚本的概率；限速由客户端 Throttle 负责
+            random.shuffle(fresh)
+            out["scanned"] = len(fresh)
+            processed: List[int] = []
+            for tid in fresh[:budget]:
+                if self._stop_event.is_set():
+                    self._log("info", "收到停止信号，本轮扫描提前结束")
+                    break
+                if self._client.daily_count >= max(1, int(self._max_requests_per_day)):
+                    self._log("warning", "当日请求配额已用尽，提前结束本轮扫描")
+                    break
+                self._scan_thread(tid, out)
+                if self._store.thread_status(tid) == ST_PARSED:
+                    processed.append(tid)
+            out["sample_size"] = len(self._store.history())
+            if bootstrapping:
+                self._log(
+                    "info",
+                    f"样本补齐中：{out['sample_size']}/{self._bootstrap_size} 条，"
+                    f"本轮新增 {out['new_records']} 条",
+                )
+
+            result = strategy.suggest(
+                self._store.history(),
+                window=self._window,
+                enabled_plays=self._plays,
+                miss_threshold=self._miss_threshold,
+                min_bet=self._min_bet,
+                max_bet=self._max_bet,
+                min_sample=self._min_sample,
+            )
+            out["action"] = result.get("action")
+            out["suggestion"] = {
+                "play": result.get("play"),
+                "play_name": result.get("play_name"),
+                "amount": result.get("amount"),
+                "expected_net": result.get("expected_net"),
+                "reason": result.get("reason"),
+            }
+            notice = strategy.format_notice(result)
+            out["notice"] = notice
+            if self._notify:
+                self._push_notice("逮顺捉豹", notice)
+
+            if result.get("action") == strategy.ACTION_BET:
+                can_bet, why = self._can_bet()
+                if not can_bet:
+                    self._log("info", f"本轮只提示不下注：{why}")
+                else:
+                    # 只回复本轮刚解析的新帖，绝不回头给历史帖追加回复
+                    target = next((tid for tid in processed if tid), 0)
+                    if not target:
+                        self._log("warning", "有建议但没有本轮新解析的帖子，本轮不参与")
+                    else:
+                        formhash = self._formhash_cache.get(target) or find_formhash(
+                            self._client.fetch_thread(target, forumid=self._forumids[0])
+                        )
+                        if not formhash:
+                            self._log("warning", f"帖子 {target} 找不到 formhash，跳过下注")
+                        else:
+                            ok2, reason2 = self._store.check_risk(
+                                max_bets_per_day=self._max_bets_per_day,
+                                max_stake_per_day=self._max_stake_per_day,
+                                stop_loss=self._stop_loss,
+                                take_profit=self._take_profit,
+                                max_requests_per_day=self._max_requests_per_day,
+                            )
+                            if not ok2:
+                                self._log("warning", f"下注前风控拦截：{reason2}")
+                            else:
+                                self._client.reply_bet(
+                                    target,
+                                    str(result.get("bet_text") or ""),
+                                    formhash,
+                                    forumid=self._forumids[0],
+                                )
+                                # 回帖成功之后才记账，失败绝不记成已下注
+                                self._store.record_bet(
+                                    target,
+                                    str(result.get("play") or ""),
+                                    int(result.get("amount") or 0),
+                                )
+                                out["bets"].append(
+                                    {
+                                        "tid": target,
+                                        "play": result.get("play"),
+                                        "amount": result.get("amount"),
+                                    }
+                                )
+                                if self._mark_notice_read:
+                                    self._mark_read_best_effort(formhash)
+
+            self._store.reset_failures()
+            self._store.touch_run()
+            return self._finish(out, True, "本轮完成")
+        except AuthError as exc:
+            self._store.record_error(f"Cookie 失效：{exc}")
+            self._store.halt_day("站点 Cookie 失效，需重新登录")
+            return self._finish(out, False, f"Cookie 失效：{exc}")
+        except QuotaExceeded as exc:
+            self._store.halt_day("当日请求配额已用尽")
+            return self._finish(out, False, f"请求配额已用尽：{exc}")
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"
+            self._store.record_error(message)
+            self._log("error", f"轮次异常：{message}\n{traceback.format_exc()[-800:]}")
+            try:
+                failures = int(self._store.summary().get("consecutive_failures") or 0)
+                if failures >= max(1, int(self._failure_limit)):
+                    self._store.halt_day(f"连续失败 {failures} 次，自动停止当日任务")
+            except Exception:
+                pass
+            return self._finish(out, False, message)
+        finally:
+            with self._lock:
+                self._running = False
+            if self._store is not None:
+                try:
+                    self._store.save()
+                except Exception as exc:
+                    self._log("warning", f"轮次落盘失败：{exc}")
+
+    def _mark_read_best_effort(self, formhash: str = "") -> None:
+        """标记已读是清洁工作，失败只记 debug，绝不影响主流程。"""
+        try:
+            self._client.mark_notice_read(formhash=formhash)
+        except Exception as exc:
+            self._log("debug", f"标记已读跳过：{exc}")
+
+    def _push_notice(self, title: str, text: str) -> bool:
+        """通过宿主消息通道推送。宿主没提供通道时只写日志。"""
+        poster = getattr(self, "post_message", None)
+        if not callable(poster):
+            self._log("warning", "宿主未提供 post_message，通知已跳过")
+            return False
+        try:
+            try:
+                from app.schemas.types import NotificationType
+
+                poster(mtype=NotificationType.Plugin, title=title, text=text)
+            except (ImportError, AttributeError, TypeError):
+                poster(title=title, text=text)
+            return True
+        except Exception as exc:
+            self._log("warning", f"通知发送失败：{exc}")
+            return False

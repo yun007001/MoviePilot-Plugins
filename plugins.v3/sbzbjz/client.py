@@ -1,0 +1,622 @@
+"""网络层：只负责把 HTTP 请求发出去，并把响应原样带回来。
+
+这一层**不做三件事**：
+1. 不解析页面 —— 解析在 :mod:`parsers`，失败要抛 :class:`parsers.ParseError`；
+2. 不做决策 —— 下不下注、下多少在 :mod:`strategy`；
+3. 不落盘 —— 状态在 :mod:`store`。
+
+它只做三件事：**限速**、**退避**、**脱敏**。
+
+## 为什么要限速
+
+站点的骰子板块是人工娱乐区，不是 API。短时间高频请求会被当成爬虫，
+轻则 403、重则封号。所以：
+
+- 每个请求之间随机等 10–30 秒（默认，可配），**串行**，不并发；
+- 落点避开整点/整分/整秒 —— 人类不会恰好在 ``12:00:00`` 点开帖子；
+- 单日请求总数有硬上限，超了直接抛 :class:`QuotaExceeded`，不"再试一次"。
+
+## 为什么要退避
+
+5xx 和超时是瞬时故障，立刻重试只会加重对方负担、也让自己更像攻击。
+用 ``2^n`` 秒退避（1、2、4、8、16），最多 5 次。
+401/403 是凭据问题，重试没有意义 —— 直接抛 :class:`AuthError` 让上层去换 Cookie。
+
+## 为什么要脱敏
+
+Cookie 里含 ``cdb_sid`` / ``cdb_auth``，泄露等于把账号交出去。
+所有进日志、进通知、进页面的文本都必须先过 :func:`mask`。
+本模块自己写日志时也一律先脱敏。
+
+## 零依赖
+
+只用标准库 ``urllib.request``。宿主环境与 MoviePilot 共享 Python 进程，
+多装一个第三方包就多一份和宿主依赖冲突的风险。
+"""
+
+from __future__ import annotations
+
+import random
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping
+
+# -- 默认参数（全部可被配置覆盖）--------------------------------------------
+
+DEFAULT_BASE_URL = "https://hdsky.me"
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+)
+DEFAULT_TIMEOUT = 20.0          # 单请求硬超时（秒），文档要求
+DEFAULT_MIN_INTERVAL = 10.0     # 两次请求的最小间隔
+DEFAULT_MAX_INTERVAL = 30.0     # 两次请求的最大间隔
+DEFAULT_MAX_RETRY = 5           # 2^5 = 32 秒，再多就该停了
+DEFAULT_RETRY_BASE = 1.0
+
+# 这些状态码重试没有意义：凭据错了 / 页面没了 / 被明确拒绝
+NO_RETRY_STATUS = (400, 401, 403, 404, 410)
+
+# 整分/整点附近的时间窗（秒），落进来就往后推一点
+_ROUND_SECONDS = 3.0
+_ROUND_NUDGE = (4.0, 9.0)
+
+
+# -- 异常 -------------------------------------------------------------------
+
+
+class NetworkError(Exception):
+    """网络层的所有异常基类。上层只需捕获这一个类型。"""
+
+
+class AuthError(NetworkError):
+    """401/403：Cookie 失效或权限不足。**不要重试**，去换 Cookie。"""
+
+
+class QuotaExceeded(NetworkError):
+    """单日请求配额用尽。当日不再发请求，次日由上层调用 :meth:`SkyClient.reset_daily`。"""
+
+
+class ResponseError(NetworkError):
+    """服务端返回了非 2xx，且不属于可重试的情况。"""
+
+    def __init__(self, status: int, url: str, body: str = "") -> None:
+        self.status = status
+        self.url = url
+        self.body = body[:500]
+        super().__init__(f"HTTP {status} <- {url}")
+
+
+# -- 脱敏 -------------------------------------------------------------------
+
+# 只匹配"键=值"或"键: 值"形态，避免把正常正文里的数字也打码
+_MASK_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    # cdb_sid=xxxx; cdb_auth=yyyy; 之类
+    (re.compile(r"(?i)\b(cdb_[a-z0-9_]{2,20}\s*=\s*)([^;\s\"']{4,})"), r"\1***"),
+    # cookie: xxxx   /  Cookie=xxxx
+    (re.compile(r"(?i)\b(cookie\s*[:=]\s*)([^\s\"';]{4,})"), r"\1***"),
+    # authorization: Bearer xxxx
+    (re.compile(r"(?i)\b(authorization\s*[:=]\s*)(?:bearer\s+)?([^\s\"';]{4,})"), r"\1***"),
+    # formhash=xxxx（提交凭据，不是密码，但也不该进日志）
+    (re.compile(r"(?i)\b(formhash\s*=\s*)([0-9a-z]{4,})"), r"\1***"),
+    (re.compile(r"(?i)\b(password\s*=\s*)([^&\s\"']{2,})"), r"\1***"),
+)
+
+# 完全按值打码的键（用于 dict 形式的配置回显）
+_SENSITIVE_KEYS = frozenset(
+    {
+        "cookie",
+        "cookies",
+        "authorization",
+        "auth",
+        "token",
+        "password",
+        "passwd",
+        "secret",
+        "formhash",
+        "cdb_sid",
+        "cdb_auth",
+    }
+)
+
+
+def mask(value: Any, *, limit: int = 0) -> str:
+    """把文本里的凭据替换成 ``***``。
+
+    Args:
+        value: 任意对象，会先 ``str()``。
+        limit: 大于 0 时截断到该长度（截断在脱敏**之后**，避免半截密钥漏出）。
+
+    Returns:
+        脱敏后的字符串。**所有**写进日志/通知/页面的外部文本都要过这里。
+    """
+    text = "" if value is None else str(value)
+    for pattern, repl in _MASK_RULES:
+        text = pattern.sub(repl, text)
+    if limit > 0 and len(text) > limit:
+        text = text[:limit] + f"...(+{len(text) - limit} 字)"
+    return text
+
+
+def mask_mapping(data: Mapping[str, Any]) -> dict[str, Any]:
+    """对配置字典做键级脱敏，用于页面回显 / 状态快照。"""
+    out: dict[str, Any] = {}
+    for key, val in data.items():
+        if str(key).lower() in _SENSITIVE_KEYS:
+            out[key] = "***" if val else ""
+        elif isinstance(val, Mapping):
+            out[key] = mask_mapping(val)
+        else:
+            out[key] = val
+    return out
+
+
+# -- 限速器 -----------------------------------------------------------------
+
+
+class Throttle:
+    """串行限速：保证两次请求之间至少隔 ``min_interval`` 秒。
+
+    用单调时钟计时，不受系统时间调整影响；``sleeper`` 可注入便于测试。
+    """
+
+    def __init__(
+        self,
+        min_interval: float = DEFAULT_MIN_INTERVAL,
+        max_interval: float = DEFAULT_MAX_INTERVAL,
+        *,
+        rng: random.Random | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], None] = time.sleep,
+        wall_clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.min_interval = max(0.0, float(min_interval))
+        self.max_interval = max(self.min_interval, float(max_interval))
+        self._rng = rng or random.Random()
+        self._clock = clock
+        self._sleeper = sleeper
+        self._wall = wall_clock
+        self._lock = threading.Lock()
+        self._last: float | None = None
+
+    def _target_gap(self) -> float:
+        return self._rng.uniform(self.min_interval, self.max_interval)
+
+    def _avoid_round_second(self, gap: float) -> float:
+        """若预计落点秒数贴近整分，就把间隔往后推几秒。
+
+        人类的操作时间不会恰好落在 ``:00`` 或 ``:59.8`` 上，
+        连续出现整秒落点是明显的机器特征。
+        """
+        try:
+            landing = (self._wall() + gap) % 60.0
+        except Exception:  # pragma: no cover - 时钟异常时不影响主流程
+            return gap
+        if landing < _ROUND_SECONDS or landing > 60.0 - _ROUND_SECONDS:
+            gap += self._rng.uniform(*_ROUND_NUDGE)
+        return gap
+
+    def wait(self) -> float:
+        """阻塞到允许发下一个请求，返回实际等待秒数。"""
+        with self._lock:
+            gap = self._avoid_round_second(self._target_gap())
+            if self._last is None:
+                delay = self._avoid_round_second(gap)
+            else:
+                elapsed = self._clock() - self._last
+                delay = max(0.0, gap - elapsed)
+                if delay > 0:
+                    delay = self._avoid_round_second(delay)
+            if delay > 0:
+                self._sleeper(delay)
+            self._last = self._clock()
+            return delay
+
+    def mark(self) -> None:
+        """记录"刚刚发过一次请求"，不等待。用于外部插入的请求。"""
+        with self._lock:
+            self._last = self._clock()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._last = None
+
+
+# -- 响应 -------------------------------------------------------------------
+
+
+@dataclass
+class Response:
+    """一次成功的 HTTP 响应。"""
+
+    url: str
+    status: int
+    text: str
+    elapsed: float
+    attempts: int = 1
+
+    def __repr__(self) -> str:  # 不要打印正文，正文可能含凭据
+        return f"<Response {self.status} {self.url} {len(self.text)}B {self.elapsed:.1f}s>"
+
+
+# -- 客户端 -----------------------------------------------------------------
+
+
+class SkyClient:
+    """Sky 站点的 HTTP 客户端。
+
+    Args:
+        base_url: 站点根地址，默认 ``https://hdsky.me``。
+        cookie_provider: **每次请求前调用**的无参函数，返回 Cookie 字符串。
+            之所以是函数而不是字符串，是因为 Cookie 会过期、用户会在
+            MoviePilot 站点管理里改，缓存住就会用旧凭据一直撞 403。
+        timeout: 单请求超时（秒）。
+        min_interval / max_interval: 请求间隔随机区间。
+        max_retry: 可重试故障的最大重试次数（不含首次）。
+        daily_limit: 单日请求硬上限，``0`` 表示不限。
+        on_request: 每次真正发出请求后回调 ``(url, status, elapsed)``，
+            上层用它累加 :meth:`store.Store.record_request`。
+        logger: 任何带 ``info``/``warning``/``debug`` 方法的对象。
+
+    实例本身不持有 Cookie 值，只持有取 Cookie 的函数。
+    """
+
+    def __init__(
+        self,
+        base_url: str = DEFAULT_BASE_URL,
+        cookie_provider: Callable[[], str | None] | None = None,
+        *,
+        timeout: float = DEFAULT_TIMEOUT,
+        min_interval: float = DEFAULT_MIN_INTERVAL,
+        max_interval: float = DEFAULT_MAX_INTERVAL,
+        max_retry: int = DEFAULT_MAX_RETRY,
+        daily_limit: int = 0,
+        user_agent: str = DEFAULT_UA,
+        on_request: Callable[[str, int, float], None] | None = None,
+        logger: Any = None,
+        rng: random.Random | None = None,
+        sleeper: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout = max(1.0, float(timeout))
+        self.max_retry = max(0, int(max_retry))
+        self.daily_limit = max(0, int(daily_limit))
+        self.user_agent = user_agent
+        self._cookie_provider = cookie_provider
+        self._on_request = on_request
+        self._logger = logger
+        self._rng = rng or random.Random()
+        self._sleeper = sleeper
+        self._throttle = Throttle(
+            min_interval,
+            max_interval,
+            rng=self._rng,
+            sleeper=sleeper,
+            clock=clock,
+        )
+        self._lock = threading.Lock()
+        self._daily_count = 0
+
+    # -- 配额 ---------------------------------------------------------------
+
+    @property
+    def daily_count(self) -> int:
+        with self._lock:
+            return self._daily_count
+
+    def reset_daily(self) -> None:
+        """跨日时由上层调用，清零当日计数。"""
+        with self._lock:
+            self._daily_count = 0
+
+    def _consume_quota(self) -> None:
+        with self._lock:
+            if self.daily_limit > 0 and self._daily_count >= self.daily_limit:
+                raise QuotaExceeded(
+                    f"当日请求数已达上限 {self.daily_limit} 次，今日不再请求"
+                )
+            self._daily_count += 1
+
+    # -- 日志 ---------------------------------------------------------------
+
+    def _log(self, level: str, message: str) -> None:
+        if not self._logger:
+            return
+        fn = getattr(self._logger, level, None)
+        if callable(fn):
+            try:
+                fn(mask(message))
+            except Exception:  # pragma: no cover - 日志失败不能影响主流程
+                pass
+
+    # -- 请求 ---------------------------------------------------------------
+
+    def _headers(self, referer: str | None) -> dict[str, str]:
+        headers = {
+            "User-Agent": self.user_agent,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Referer": referer or f"{self.base_url}/",
+            "Connection": "keep-alive",
+        }
+        cookie = ""
+        if self._cookie_provider is not None:
+            try:
+                cookie = (self._cookie_provider() or "").strip()
+            except Exception as exc:  # 取 Cookie 失败不该炸在请求里
+                self._log("warning", f"读取 Cookie 失败：{exc}")
+                cookie = ""
+        if cookie:
+            headers["Cookie"] = cookie
+        return headers
+
+    def _decode(self, raw: bytes, charset: str | None) -> str:
+        for enc in (charset, "utf-8", "gb18030"):
+            if not enc:
+                continue
+            try:
+                return raw.decode(enc, errors="replace")
+            except (LookupError, UnicodeDecodeError):
+                continue
+        return raw.decode("utf-8", errors="replace")
+
+    def _charset_of(self, headers: Mapping[str, str] | Any) -> str | None:
+        try:
+            ctype = headers.get("Content-Type", "") or ""
+        except Exception:
+            return None
+        match = re.search(r"charset=([\w-]+)", ctype, re.I)
+        return match.group(1) if match else None
+
+    def _open_once(
+        self,
+        method: str,
+        url: str,
+        data: bytes | None,
+        referer: str | None,
+    ) -> Response:
+        started = time.monotonic()
+        req = urllib.request.Request(url, data=data, method=method)
+        for key, val in self._headers(referer).items():
+            req.add_header(key, val)
+        if data is not None and "Content-Type" not in req.headers:
+            req.add_header("Content-Type", "application/x-www-form-urlencoded")
+
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            raw = resp.read()
+            charset = self._charset_of(resp.headers)
+            status = int(getattr(resp, "status", 200) or 200)
+            final_url = resp.geturl() or url
+        elapsed = time.monotonic() - started
+        return Response(
+            url=final_url,
+            status=status,
+            text=self._decode(raw, charset),
+            elapsed=elapsed,
+        )
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        data: Mapping[str, Any] | None = None,
+        referer: str | None = None,
+    ) -> Response:
+        """发一个请求，带限速、重试、配额与脱敏日志。
+
+        Raises:
+            QuotaExceeded: 当日配额用尽。
+            AuthError: 401/403，凭据问题，**不重试**。
+            ResponseError: 其它非 2xx。
+            NetworkError: 重试用尽后仍失败。
+        """
+        url = path if path.startswith(("http://", "https://")) else f"{self.base_url}/{path.lstrip('/')}"
+        if params:
+            query = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+            if query:
+                url = f"{url}{'&' if '?' in url else '?'}{query}"
+        body = None
+        if data is not None:
+            body = urllib.parse.urlencode(data).encode("utf-8")
+
+        self._consume_quota()
+        self._throttle.wait()
+
+        last_error: Exception | None = None
+        for attempt in range(self.max_retry + 1):
+            try:
+                resp = self._open_once(method, url, body, referer)
+                if self._on_request:
+                    try:
+                        self._on_request(url, resp.status, resp.elapsed)
+                    except Exception:  # pragma: no cover
+                        pass
+                self._log(
+                    "debug",
+                    f"{method} {mask(url, limit=200)} -> {resp.status} "
+                    f"{len(resp.text)}B {resp.elapsed:.1f}s (第 {attempt + 1} 次)",
+                )
+                resp.attempts = attempt + 1
+                return resp
+            except urllib.error.HTTPError as exc:
+                status = int(exc.code or 0)
+                try:
+                    body_text = exc.read().decode("utf-8", errors="replace")
+                except Exception:
+                    body_text = ""
+                if status in (401, 403):
+                    # 凭据问题，重试只会更快被封
+                    self._log("warning", f"{method} {mask(url, 200)} -> {status}，Cookie 可能已失效")
+                    raise AuthError(
+                        f"HTTP {status}：Cookie 可能已失效或权限不足（{mask(url, 200)}）"
+                    ) from exc
+                if status in NO_RETRY_STATUS:
+                    raise ResponseError(status, mask(url, 200), body_text) from exc
+                last_error = ResponseError(status, mask(url, 200), body_text)
+                self._log("warning", f"{method} {mask(url, 200)} -> {status}，准备退避重试")
+            except urllib.error.URLError as exc:
+                reason = getattr(exc, "reason", exc)
+                last_error = NetworkError(f"连接失败：{mask(reason, 200)}")
+                self._log("warning", f"{method} {mask(url, 200)} 连接失败：{mask(reason, 200)}")
+            except TimeoutError as exc:
+                last_error = NetworkError(f"请求超时（{self.timeout:.0f} 秒）")
+                self._log("warning", f"{method} {mask(url, 200)} 超时")
+            except OSError as exc:
+                last_error = NetworkError(f"网络异常：{mask(exc, 200)}")
+                self._log("warning", f"{method} {mask(url, 200)} 网络异常：{mask(exc, 200)}")
+
+            if attempt >= self.max_retry:
+                break
+            backoff = DEFAULT_RETRY_BASE * (2 ** attempt)
+            self._log("info", f"第 {attempt + 1} 次失败，{backoff:.0f} 秒后重试")
+            self._sleeper(backoff)
+
+        raise NetworkError(
+            f"重试 {self.max_retry} 次仍失败：{last_error or '未知错误'}"
+        )
+
+    def get(self, path: str, **kwargs: Any) -> str:
+        return self.request("GET", path, **kwargs).text
+
+    def post(self, path: str, **kwargs: Any) -> str:
+        return self.request("POST", path, **kwargs).text
+
+    # -- 站点具体入口（路径与字段全部可配，因为真实接口尚未取样）-------------
+
+    def fetch_list(self, forumid: int, page: int = 1, *, path: str = "forums.php") -> str:
+        """抓板块列表页。只用于**发现 tid**，不在这里解析点数。"""
+        return self.get(
+            path,
+            params={"action": "viewforum", "forumid": int(forumid), "page": max(1, int(page))},
+        )
+
+    def fetch_thread(
+        self,
+        tid: int,
+        page: int = 1,
+        *,
+        forumid: int = 71,
+        path: str = "forums.php",
+    ) -> str:
+        """抓帖子详情页。HDSky 是 NexusPHP，帖子键是 ``topicid`` 而非 ``tid``。"""
+        return self.get(
+            path,
+            params={
+                "action": "viewtopic",
+                "forumid": int(forumid),
+                "topicid": int(tid),
+                "page": max(1, int(page)),
+            },
+            referer=(
+                f"{self.base_url}/forums.php?action=viewforum&forumid={int(forumid)}"
+            ),
+        )
+
+    def reply_bet(
+        self,
+        tid: int,
+        message: str,
+        formhash: str,
+        *,
+        forumid: int = 71,
+        path: str = "forums.php",
+        extra: Mapping[str, Any] | None = None,
+    ) -> str:
+        """回复帖子（魔力玩法参与）。HDSky 是 NexusPHP：回复即参与。
+
+        Args:
+            tid: 帖子 ID（NexusPHP 里叫 ``topicid``）。
+            message: 回复正文，例如 ``"顺子 100"``，这里的 100 是**魔力点数**。
+            formhash: 从详情页提取的表单令牌。
+            forumid: 板块 ID。
+            path: 提交入口，NexusPHP 通常仍走 ``forums.php``。
+            extra: 额外表单字段。若站点实际字段与 ``body`` 不同，用配置注入覆盖。
+
+        Returns:
+            响应正文。
+        """
+        payload: dict[str, Any] = {
+            "formhash": formhash,
+            "body": message,
+            "subject": "",
+        }
+        if extra:
+            payload.update(extra)
+        return self.post(
+            path,
+            params={
+                "action": "reply",
+                "forumid": int(forumid),
+                "topicid": int(tid),
+                "formhash": formhash,
+            },
+            data=payload,
+            referer=(
+                f"{self.base_url}/forums.php?action=viewtopic"
+                f"&forumid={int(forumid)}&topicid={int(tid)}"
+            ),
+        )
+
+    def mark_notice_read(self, *, path: str = "messages.php", formhash: str = "") -> str:
+        """批量标记站内信已读（**可选功能，默认关闭**）。
+
+        站点是 NexusPHP，故默认入口改为 ``messages.php``；具体参数未取样，
+        失败时上层降级为"跳过"，绝不让整个轮次失败。
+        """
+        return self.get(
+            path,
+            params={
+                "action": "markread",
+                "formhash": formhash or None,
+            },
+        )
+
+
+# -- 表单令牌提取 -----------------------------------------------------------
+
+# formhash 是论坛表单令牌，属于**技术参数**而非业务字段，
+# 所以放在网络层而不是 parsers（parsers 只管骰子/帖子/盈亏）。
+FORMHASH_PATTERN = re.compile(
+    r"(?:formhash\s*[=:]\s*[\"']?|name=[\"']formhash[\"']\s+value=[\"'])"
+    r"([0-9a-z]{6,16})",
+    re.I,
+)
+
+
+def find_formhash(html: str) -> str | None:
+    """从页面里找 ``formhash``，找不到返回 ``None``。
+
+    找不到不是错误（可能是未登录），上层据此决定是跳过还是报 Cookie 失效。
+    """
+    if not html:
+        return None
+    match = FORMHASH_PATTERN.search(html)
+    return match.group(1) if match else None
+
+
+__all__ = [
+    "AuthError",
+    "DEFAULT_BASE_URL",
+    "DEFAULT_MAX_INTERVAL",
+    "DEFAULT_MAX_RETRY",
+    "DEFAULT_MIN_INTERVAL",
+    "DEFAULT_TIMEOUT",
+    "FORMHASH_PATTERN",
+    "NetworkError",
+    "QuotaExceeded",
+    "Response",
+    "ResponseError",
+    "SkyClient",
+    "Throttle",
+    "find_formhash",
+    "mask",
+    "mask_mapping",
+]

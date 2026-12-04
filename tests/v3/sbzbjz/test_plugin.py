@@ -1,0 +1,407 @@
+"""逮顺捉豹插件的纯离线测试。
+
+不依赖 MoviePilot 宿主、不访问网络、不读写用户目录。
+运行方式：
+
+    python -m unittest discover -s tests/v3/sbzbjz -p 'test_*.py' -v
+"""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import types
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# 宿主打桩：必须在导入插件之前完成
+# ---------------------------------------------------------------------------
+
+_ROOT = Path(__file__).resolve().parents[3]
+_PLUGINS_DIR = _ROOT / "plugins.v3"
+if str(_PLUGINS_DIR) not in sys.path:
+    sys.path.insert(0, str(_PLUGINS_DIR))
+
+_app = types.ModuleType("app")
+_app.__path__ = []
+_app_plugins = types.ModuleType("app.plugins")
+
+
+class _PluginBase:  # noqa: D101 - 只模拟宿主基类所需的最小行为
+    def __init__(self) -> None:
+        self.logger = None
+        self.config = {}
+
+
+_app_plugins._PluginBase = _PluginBase
+sys.modules["app"] = _app
+sys.modules["app.plugins"] = _app_plugins
+
+import sbzbjz  # noqa: E402
+from sbzbjz import client as sb_client  # noqa: E402
+from sbzbjz import dice, parsers, strategy, store  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# 数学
+# ---------------------------------------------------------------------------
+
+
+class TestDice(unittest.TestCase):
+    def test_classify_rules(self) -> None:
+        self.assertEqual(dice.classify((1, 2, 3)), dice.SHUNZI)
+        self.assertEqual(dice.classify((4, 5, 6)), dice.SHUNZI)
+        self.assertEqual(dice.classify((6, 5, 4)), dice.SHUNZI)
+        self.assertEqual(dice.classify((6, 6, 6)), dice.BAOZI)
+        # 重复点数不是顺子
+        self.assertEqual(dice.classify((1, 1, 2)), dice.OTHER)
+        self.assertEqual(dice.classify((6, 6, 1)), dice.OTHER)
+        self.assertEqual(dice.classify((1, 3, 5)), dice.OTHER)
+
+    def test_exhaustive_math(self) -> None:
+        counts = dice.verify_math()
+        self.assertEqual(counts[dice.SHUNZI], 24)
+        self.assertEqual(counts[dice.BAOZI], 6)
+        self.assertEqual(counts[dice.OTHER], 186)
+        self.assertAlmostEqual(dice.RETURN_RATE[dice.SHUNZI], 7.8 * 24 / 216)
+        self.assertAlmostEqual(dice.RETURN_RATE[dice.BAOZI], 33.0 * 6 / 216)
+        self.assertLess(dice.RETURN_RATE[dice.BAOZI], 1.0)
+        self.assertLess(dice.expected_value(1000, dice.BAOZI), 0)
+
+
+# ---------------------------------------------------------------------------
+# 解析：匹配失败必须报错，不能猜
+# ---------------------------------------------------------------------------
+
+
+class TestParsers(unittest.TestCase):
+    def test_extract_tids(self) -> None:
+        raw = (
+            '<a href="forums.php?action=viewtopic&forumid=71&topicid=101">A</a>'
+            '<a href="forums.php?action=viewtopic&forumid=71&topicid=101">B</a>'
+            '<a href="forums.php?action=viewtopic&forumid=71&topicid=202">C</a>'
+        )
+        self.assertEqual(parsers.extract_tids(raw), [101, 202])
+
+    def test_extract_tids_fails_loudly(self) -> None:
+        with self.assertRaises(parsers.ParseError) as caught:
+            parsers.extract_tids("<div>页面结构变了</div>")
+        self.assertEqual(caught.exception.field, "tid")
+
+    def test_dice_chars_and_roll(self) -> None:
+        self.assertEqual(parsers.normalize_dice_chars("⚀⚁⚂"), "123")
+        title = "本轮开奖时间: 2026-12-05 06:41:15 【 大 2,3,4 】"
+        self.assertEqual(parsers.extract_roll(title), (2, 3, 4))
+        self.assertEqual(parsers.extract_roll("【 小 6,5,4 】"), (6, 5, 4))
+        # 没有标题锚点就不猜
+        with self.assertRaises(parsers.ParseError):
+            parsers.extract_roll("本轮开奖: 2,3,4 大")
+
+    def test_settle_optional_and_strict(self) -> None:
+        self.assertIsNone(parsers.try_extract_settle("尚未开奖"))
+        raw = (
+            "[评分]\n2026-12-05 06:30:41 - aoqilajiao -100 评分理由:颁奖\n"
+            "评分总和: -100"
+        )
+        self.assertEqual(parsers.extract_settle(raw), ("lose", 100))
+        # 时间戳里的 -05 绝不能被当成亏损
+        self.assertEqual(parsers.extract_settle("评分总和: +780"), ("win", 780))
+        with self.assertRaises(parsers.ParseError):
+            parsers.extract_settle("2026-12-05 06:30:41 - aoqilajiao -100")
+
+    def test_formhash(self) -> None:
+        self.assertEqual(sb_client.find_formhash('<input value="formhash=abc123">'), "abc123")
+        self.assertEqual(
+            sb_client.find_formhash('<input name="formhash" value="abc123" />'), "abc123"
+        )
+        self.assertIsNone(sb_client.find_formhash("<html></html>"))
+
+    def test_mask_never_leaks(self) -> None:
+        secret = "abcdefghijklmnopqrstuvwxyz"
+        masked = sb_client.mask(f"Cookie: {secret}; formhash=12345678")
+        self.assertNotIn(secret, masked)
+        self.assertNotIn("12345678", masked)
+        self.assertEqual(sb_client.mask_mapping({"cookie": secret})["cookie"], "***")
+
+
+# ---------------------------------------------------------------------------
+# 存储：状态机、幂等、风控
+# ---------------------------------------------------------------------------
+
+
+class TestStore(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = store.Store(self._tmp.name)
+        self.store.load()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_history_newest_first_and_dedup(self) -> None:
+        self.assertTrue(self.store.add_history(1, (1, 2, 3), dice.SHUNZI))
+        self.assertFalse(self.store.add_history(1, (1, 2, 3), dice.SHUNZI))
+        self.assertTrue(self.store.add_history(2, (6, 6, 6), dice.BAOZI))
+        history = self.store.history()
+        self.assertEqual([h["tid"] for h in history], [2, 1])
+
+    def test_status_transitions(self) -> None:
+        ok, reason = self.store.check_risk(max_bets_per_day=1)
+        self.assertTrue(ok, reason)
+        self.store.record_bet(11, dice.SHUNZI, 500)
+        self.assertEqual(self.store.thread_status(11), store.ST_SUBMITTED)
+        # submitted 之后不能被回退
+        self.store.upsert_thread(11, status=store.ST_SEEN)
+        self.assertEqual(self.store.thread_status(11), store.ST_SUBMITTED)
+        # 只有结算能推进
+        self.store.record_settle(11, "win", 780)
+        self.assertEqual(self.store.thread_status(11), store.ST_SETTLED)
+        self.assertEqual(self.store.day_snapshot()["profit"], 780)
+        self.assertEqual(self.store.pending_settle(), [])
+
+    def test_risk_gates(self) -> None:
+        self.store.record_bet(1, dice.SHUNZI, 600)
+        ok, reason = self.store.check_risk(max_bets_per_day=1)
+        self.assertFalse(ok)
+        self.assertIn("下注次数", reason)
+        ok, reason = self.store.check_risk(max_stake_per_day=500)
+        self.assertFalse(ok)
+        self.assertIn("投入", reason)
+        self.store.halt_day("测试停牌")
+        ok, reason = self.store.check_risk()
+        self.assertFalse(ok)
+        self.assertIn("测试停牌", reason)
+
+    def test_failures_and_roll_day(self) -> None:
+        self.store.record_error("失败一次")
+        self.assertEqual(self.store.summary()["consecutive_failures"], 1)
+        self.store.reset_failures()
+        self.assertEqual(self.store.summary()["consecutive_failures"], 0)
+        old = datetime(2000, 1, 1, tzinfo=store.CN_TZ)
+        self.assertTrue(self.store.roll_day(old))
+        self.assertEqual(self.store.day_snapshot()["bets"], 0)
+
+
+# ---------------------------------------------------------------------------
+# 策略：建议必须带负期望声明
+# ---------------------------------------------------------------------------
+
+
+class TestStrategy(unittest.TestCase):
+    def test_summarize_keys(self) -> None:
+        summary = strategy.summarize([], 300)
+        for key in (
+            "sample_size",
+            "window",
+            "stats",
+            "table",
+            "disclaimer",
+            "ban_note",
+            "sample_hint",
+        ):
+            self.assertIn(key, summary)
+        self.assertEqual(summary["sample_size"], 0)
+
+    def test_suggest_skip_and_bet(self) -> None:
+        # 36 期：顺子 8 期未出（比值 1.0），豹子 35 期未出（比值 1.0）→ 平局
+        history = [
+            {"tid": i, "roll": [1, 2, 3] if i == 8 else ([2, 2, 2] if i == 35 else [1, 3, 5]),
+             "play": dice.SHUNZI if i == 8 else (dice.BAOZI if i == 35 else dice.OTHER)}
+            for i in range(36)
+        ]
+        skipped = strategy.suggest(
+            history,
+            miss_threshold={dice.SHUNZI: 99, dice.BAOZI: 99},
+            min_sample=1,
+        )
+        self.assertEqual(skipped["action"], strategy.ACTION_SKIP)
+        self.assertIn("负期望", strategy.format_notice(skipped))
+
+        bet = strategy.suggest(
+            history,
+            miss_threshold={dice.SHUNZI: 0, dice.BAOZI: 0},
+            min_bet=500,
+            max_bet=500,
+            min_sample=1,
+            rand_int=lambda _a, _b: 500,
+        )
+        self.assertEqual(bet["action"], strategy.ACTION_BET)
+        self.assertEqual(bet["play"], dice.BAOZI)  # 比值相同才看返还率
+        self.assertEqual(bet["amount"], 500)
+        self.assertLess(bet["expected_net"], 0)
+        notice = strategy.format_notice(bet)
+        self.assertIn("返还率", notice)
+        self.assertIn("赌徒谬误", notice)
+
+    def test_thresholds_derived_from_geometry(self) -> None:
+        self.assertEqual(strategy.expected_miss(dice.SHUNZI), 8)
+        self.assertEqual(strategy.expected_miss(dice.BAOZI), 35)
+        self.assertEqual(
+            strategy.DEFAULT_MISS_THRESHOLD,
+            {dice.SHUNZI: 8, dice.BAOZI: 35},
+        )
+
+    def test_sample_gate_blocks_thin_history(self) -> None:
+        history = [{"roll": [1, 3, 5], "play": dice.OTHER} for _ in range(30)]
+        result = strategy.suggest(
+            history,
+            miss_threshold={dice.SHUNZI: 0, dice.BAOZI: 0},
+            min_sample=120,
+        )
+        self.assertEqual(result["action"], strategy.ACTION_SKIP)
+        self.assertIn("样本不足", result["reason"])
+
+    def test_tie_break_prefers_larger_normalized_miss(self) -> None:
+        # 30 期都没出：顺子比值 30/8=3.75，豹子比值 30/35=0.86 → 应出顺子
+        history = [{"roll": [1, 3, 5], "play": dice.OTHER} for _ in range(30)]
+        result = strategy.suggest(
+            history,
+            miss_threshold={dice.SHUNZI: 0, dice.BAOZI: 0},
+            min_sample=1,
+        )
+        self.assertEqual(result["action"], strategy.ACTION_BET)
+        self.assertEqual(result["play"], dice.SHUNZI)
+        self.assertIn("平均等待期", result["reason"])
+
+
+# ---------------------------------------------------------------------------
+# 插件：宿主契约与一轮闭环（假客户端）
+# ---------------------------------------------------------------------------
+
+
+class _FakeClient:
+    def __init__(self) -> None:
+        self.daily_count = 0
+        self.replies: list[tuple[int, str, str]] = []
+        self.html = (
+            '<a href="forums.php?action=viewtopic&forumid=71&topicid=777">t</a>'
+        )
+
+    def fetch_list(self, forumid: int, page: int = 1, **_kwargs: object) -> str:
+        self.daily_count += 1
+        return self.html
+
+    def fetch_thread(self, tid: int, page: int = 1, **_kwargs: object) -> str:
+        self.daily_count += 1
+        return "本轮开奖时间: 2026-12-05 06:41:15 【 大 2,3,4 】"
+
+    def reply_bet(self, tid: int, message: str, formhash: str, **_kwargs: object) -> str:
+        self.daily_count += 1
+        self.replies.append((tid, message, formhash))
+        return "<xml>ok</xml>"
+
+    def mark_notice_read(self, **_kwargs: object) -> str:
+        self.daily_count += 1
+        return ""
+
+    def reset_daily(self) -> None:
+        self.daily_count = 0
+
+
+class TestPlugin(unittest.TestCase):
+    def setUp(self) -> None:
+        self.plugin = sbzbjz.Sbzbjz()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = store.Store(self._tmp.name)
+        self.store.load()
+        self.client = _FakeClient()
+        self.plugin._enabled = True
+        self.plugin._store = self.store
+        self.plugin._client = self.client
+        self.plugin._notify = False
+        self.plugin._only_notify = True
+
+    def tearDown(self) -> None:
+        self.plugin.stop_service()
+        self._tmp.cleanup()
+
+    def test_contract_surface(self) -> None:
+        self.assertEqual(self.plugin.plugin_name, "逮顺捉豹")
+        for method in (
+            "init_plugin",
+            "get_state",
+            "get_form",
+            "get_page",
+            "get_api",
+            "get_service",
+            "get_command",
+            "stop_service",
+        ):
+            self.assertTrue(callable(getattr(self.plugin, method)), method)
+
+    def test_form_ids_match_defaults(self) -> None:
+        form, default = self.plugin.get_form()
+        ids = [item["id"] for item in form]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(set(ids), set(default))
+        self.assertIn("only_notify", ids)
+        self.assertIn("cron", ids)
+
+    def test_page_and_api(self) -> None:
+        elements, variables = self.plugin.get_page()
+        self.assertIsInstance(elements, list)
+        self.assertGreater(len(elements), 3)
+        self.assertIn("sample_size", variables)
+        paths = [item["path"] for item in self.plugin.get_api()]
+        self.assertEqual(paths, ["/status", "/history", "/stats", "/run"])
+        for item in self.plugin.get_api():
+            self.assertIn(item["auth"], ("bear", "apikey"))
+            self.assertNotEqual(item["auth"], "none")
+
+    def test_state_disabled_and_ready(self) -> None:
+        self.plugin._enabled = False
+        self.assertFalse(self.plugin.get_state()[0])
+        self.plugin._enabled = True
+        ready, text = self.plugin.get_state()
+        self.assertTrue(ready, text)
+
+    def test_bad_pattern_falls_back(self) -> None:
+        self.plugin._apply_config({"thread_pattern": "([unclosed"})
+        self.assertEqual(self.plugin._thread_pattern, parsers.DEFAULT_THREAD_PATTERN)
+
+    def test_run_round_is_idempotent_and_never_bets_when_only_notify(self) -> None:
+        first = self.plugin._run_round("test")
+        self.assertTrue(first["ok"], first["message"])
+        self.assertEqual(first["scanned"], 1)
+        self.assertEqual(first["new_records"], 1)
+        self.assertEqual(self.client.replies, [])
+        self.assertEqual(self.store.history()[0]["roll"], [2, 3, 4])
+
+        second = self.plugin._run_round("test")
+        self.assertTrue(second["ok"], second["message"])
+        # 同一 tid 不重复入库
+        self.assertEqual(len(self.store.history()), 1)
+        self.assertEqual(self.client.replies, [])
+        self.assertEqual(second["new_records"], 0)
+
+    def test_bootstrap_then_incremental(self) -> None:
+        """首轮补齐中；样本达标后只翻列表页，不再重复抓老帖详情。"""
+        first = self.plugin._run_round("test")
+        self.assertTrue(first["ok"], first["message"])
+        self.assertTrue(first["bootstrapping"])
+        self.assertEqual(first["sample_size"], 1)
+        self.assertEqual(len(self.store.history()), 1)
+
+        self.plugin._bootstrap_size = 1
+        before = self.client.daily_count
+        second = self.plugin._run_round("test")
+        self.assertTrue(second["ok"], second["message"])
+        self.assertFalse(second["bootstrapping"])
+        self.assertEqual(second["scanned"], 0)
+        self.assertEqual(len(self.store.history()), 1)
+        # 只翻了 2 页列表，没有再请求详情页
+        self.assertEqual(self.client.daily_count - before, 2)
+
+    def test_status_api_shape(self) -> None:
+        payload = self.plugin.api_status()
+        self.assertTrue(payload["success"])
+        self.assertIn("day", payload["data"])
+        self.assertIn("totals", payload["data"])
+        stats = self.plugin.api_stats()
+        self.assertIn("disclaimer", stats["data"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
