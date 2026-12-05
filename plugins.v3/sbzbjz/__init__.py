@@ -52,7 +52,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.9"
+__version__ = "0.2.10"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -1740,19 +1740,21 @@ class Sbzbjz(_PluginBase):
         except Exception as exc:
             self._log("warning", f"触发一轮失败：{exc}")
 
-    def _refresh_profile(self, force: bool = False) -> None:
+    def _refresh_profile(self, force: bool = False, store=None, client=None) -> None:
         """抓首页用户条，缓存「用户名 / 魔力值」供详情页展示。
 
         10 分钟内不重复抓，避免每轮都多打一次首页。抓取失败只是跳过，
         绝不影响主流程。
         """
-        if self._store is None or self._client is None:
+        store = store if store is not None else self._store
+        client = client if client is not None else self._client
+        if store is None or client is None:
             return
         now_mono = time.monotonic()
         if not force and (now_mono - float(getattr(self, "_profile_at", 0.0))) < 600.0:
             return
         try:
-            raw = self._client.fetch_home()
+            raw = client.fetch_home()
         except AuthError as exc:
             # 用户条抓取失败不致命：真正需要鉴权的抓取在后面，会把 Cookie 问题暴露出来
             self._log("debug", f"读取用户条鉴权失败（稍后主流程会处理）：{exc}")
@@ -1766,7 +1768,7 @@ class Sbzbjz(_PluginBase):
         info = parsers.extract_userbar(raw)
         if info.get("username") or info.get("magic") is not None:
             try:
-                self._store.set_profile(
+                store.set_profile(
                     info.get("username") or "",
                     info.get("magic"),
                     info.get("magic_text") or "",
@@ -1782,9 +1784,10 @@ class Sbzbjz(_PluginBase):
         否则 bootstrap 会连着占锁，把整点/半点的实时采集全部饿死。
         """
         self._log("info", "后台样本补齐启动")
-        while not self._stop_event.is_set() and self._enabled and self._store is not None:
+        store = self._store
+        while not self._stop_event.is_set() and self._enabled and store is not None:
             try:
-                if len(self._store.history()) >= int(self._bootstrap_size):
+                if len(store.history()) >= int(self._bootstrap_size):
                     break
             except Exception:
                 break
@@ -1829,11 +1832,14 @@ class Sbzbjz(_PluginBase):
         )
         return out
 
-    def _discover_tids(self, pages: int | None = None) -> List[int]:
+    def _discover_tids(self, pages: int | None = None, store=None, client=None) -> List[int]:
         """列表页只负责发现 tid，绝不在这里解析骰子。
 
         首次补样本时会临时多翻几页；平时只翻配置页数，省请求。
         """
+        client = client if client is not None else self._client
+        if client is None:
+            return []
         ordered: List[int] = []
         seen: set[int] = set()
         page_limit = max(1, int(pages if pages is not None else self._max_pages))
@@ -1842,11 +1848,11 @@ class Sbzbjz(_PluginBase):
             for page in range(1, page_limit + 1):
                 if self._stop_event.is_set():
                     break
-                if req_limit > 0 and self._client.daily_count >= req_limit:
+                if req_limit > 0 and client.daily_count >= req_limit:
                     self._log("info", "列表页翻页时当日请求配额已用尽，停止翻页")
                     break
                 try:
-                    raw = self._client.fetch_list(int(forumid), page)
+                    raw = client.fetch_list(int(forumid), page)
                 except (AuthError, QuotaExceeded):
                     raise
                 except Exception as exc:
@@ -1868,38 +1874,46 @@ class Sbzbjz(_PluginBase):
                         ordered.append(tid)
         return ordered
 
-    def _settle_pending(self) -> int:
+    def _settle_pending(self, store=None, client=None) -> int:
         """结算已下注但还没开奖的帖子。只认解析器给出的硬结果。"""
+        store = store if store is not None else self._store
+        client = client if client is not None else self._client
+        if store is None or client is None:
+            return
         settled = 0
-        for item in self._store.pending_settle():
+        for item in store.pending_settle():
             tid = int(item.get("tid") or 0)
             if tid <= 0:
                 continue
             try:
-                raw = self._client.fetch_thread(tid, forumid=self._forumids[0])
+                raw = client.fetch_thread(tid, forumid=self._forumids[0])
             except (AuthError, QuotaExceeded):
                 raise
             except Exception as exc:
-                self._store.record_error(f"结算轮询失败 tid={tid}: {exc}")
+                store.record_error(f"结算轮询失败 tid={tid}: {exc}")
                 self._log("warning", f"帖子 {tid} 结算轮询失败：{exc}")
                 continue
             result = parsers.try_extract_settle(raw, self._settle_pattern)
             if result is None:
                 continue
             # record_settle 内部会同步 day/totals 并把线程置为 ST_SETTLED
-            self._store.record_settle(tid, result[0], result[1])
+            store.record_settle(tid, result[0], result[1])
             settled += 1
             self._log("info", f"帖子 {tid} 已结算：{result[0]} {result[1]} 魔力")
         return settled
 
-    def _scan_thread(self, tid: int, out: Dict[str, Any]) -> None:
+    def _scan_thread(self, tid: int, out: Dict[str, Any], store=None, client=None) -> None:
         """详情页解析：formhash、骰子、结算。解析失败只记错误，不猜值。"""
+        store = store if store is not None else self._store
+        client = client if client is not None else self._client
+        if store is None or client is None:
+            return
         try:
-            raw = self._client.fetch_thread(tid, forumid=self._forumids[0])
+            raw = client.fetch_thread(tid, forumid=self._forumids[0])
         except (AuthError, QuotaExceeded):
             raise
         except Exception as exc:
-            self._store.record_error(f"详情页抓取失败 tid={tid}: {exc}")
+            store.record_error(f"详情页抓取失败 tid={tid}: {exc}")
             self._log("warning", f"帖子 {tid} 抓取失败：{exc}")
             return
 
@@ -1908,8 +1922,8 @@ class Sbzbjz(_PluginBase):
             self._formhash_cache[tid] = formhash
 
         settle = parsers.try_extract_settle(raw, self._settle_pattern)
-        if settle is not None and self._store.thread_status(tid) == ST_SUBMITTED:
-            self._store.record_settle(tid, settle[0], settle[1])
+        if settle is not None and store.thread_status(tid) == ST_SUBMITTED:
+            store.record_settle(tid, settle[0], settle[1])
             out["settled"] = int(out.get("settled") or 0) + 1
 
         try:
@@ -1921,16 +1935,16 @@ class Sbzbjz(_PluginBase):
                 self._log("debug", f"帖子 {tid} 尚未开奖，保留待下轮再抓")
                 return
             # 真·解析失败（页面有【】但格式对不上）：用 ST_FAILED 暴露出来。
-            self._store.upsert_thread(tid, status=ST_FAILED, parse_error=str(exc)[:200])
-            self._store.record_error(f"骰子解析失败 tid={tid}: {exc}")
+            store.upsert_thread(tid, status=ST_FAILED, parse_error=str(exc)[:200])
+            store.record_error(f"骰子解析失败 tid={tid}: {exc}")
             self._log("warning", f"帖子 {tid} 骰子解析失败：{exc}")
             return
 
         play = dice.classify(roll)
-        if self._store.add_history(tid, roll, play, at=_fmt_dt(_now())):
+        if store.add_history(tid, roll, play, at=_fmt_dt(_now())):
             out["new_records"] = int(out.get("new_records") or 0) + 1
-        if self._store.thread_status(tid) in (None, ST_SEEN):
-            self._store.upsert_thread(tid, status=ST_PARSED, roll=list(roll), play=play)
+        if store.thread_status(tid) in (None, ST_SEEN):
+            store.upsert_thread(tid, status=ST_PARSED, roll=list(roll), play=play)
 
     def _run_round(self, trigger: str = "manual") -> Dict[str, Any]:
         """一轮完整流程。可被 cron / API / 命令调用，互斥且可重复进入。"""
@@ -1969,22 +1983,26 @@ class Sbzbjz(_PluginBase):
             if trigger == "catchup":
                 # 只有补跑真正拿到锁才消费登记标志；被挡时保留，下一次继续补
                 self._catchup_pending = False
+            # 整轮持有快照：并发保存配置/停止插件会把 self._store 置空，
+            # 用局部量就不会中途踩空（曾触发 'NoneType' has no attribute 'thread_status'）。
+            store = self._store
+            client = self._client
 
         try:
             if not self._enabled:
                 return self._finish(out, False, "插件未启用")
-            if self._store is None or self._client is None:
+            if store is None or client is None:
                 return self._finish(out, False, "数据或网络客户端未初始化，请重新保存配置")
 
-            if self._store.roll_day():
+            if store.roll_day():
                 self._log("info", "跨日：当日统计已重置")
-                if self._client.daily_count:
-                    self._client.reset_daily()
+                if client.daily_count:
+                    client.reset_daily()
 
             # 先刷新用户名/魔力值（10 分钟内不重复抓），失败只跳过
-            self._refresh_profile()
+            self._refresh_profile(store=store, client=client)
 
-            ok, reason = self._store.check_risk(
+            ok, reason = store.check_risk(
                 max_bets_per_day=self._max_bets_per_day,
                 max_stake_per_day=self._max_stake_per_day,
                 stop_loss=self._stop_loss,
@@ -1994,14 +2012,14 @@ class Sbzbjz(_PluginBase):
             if not ok:
                 return self._finish(out, False, reason)
 
-            fail_before = int(self._store.summary().get("consecutive_failures") or 0)
-            out["settled"] = self._settle_pending()
+            fail_before = int(store.summary().get("consecutive_failures") or 0)
+            out["settled"] = self._settle_pending(store=store, client=client)
 
             # ---- 样本策略：首次补齐后只做增量 ----
             # 首轮起每轮分批抓满 bootstrap_size 条历史开奖并落盘；
             # 抓满后列表页仍翻（很便宜），但详情页只给从未见过的 tid，
             # 已 parsed/settled/submitted 的老帖一律不再请求。
-            have = len(self._store.history())
+            have = len(store.history())
             bootstrapping = have < int(self._bootstrap_size)
             remaining = max(0, int(self._bootstrap_size) - have)
             per_round = max(0, int(self._max_threads_per_round))
@@ -2010,8 +2028,8 @@ class Sbzbjz(_PluginBase):
             out["bootstrapping"] = bootstrapping
             out["sample_size"] = have
 
-            tids = self._discover_tids(page_limit)
-            fresh = [tid for tid in tids if self._store.thread_status(tid) is None]
+            tids = self._discover_tids(page_limit, client=client)
+            fresh = [tid for tid in tids if store.thread_status(tid) is None]
             # 顺序随机，降低被识别为固定脚本的概率；限速由客户端 Throttle 负责
             random.shuffle(fresh)
             out["scanned"] = len(fresh)
@@ -2022,20 +2040,20 @@ class Sbzbjz(_PluginBase):
                     self._log("info", "收到停止信号，本轮扫描提前结束")
                     break
                 # 0 表示不限；只有 >0 时才按配额截止（原写法 max(1,0)=1 会把"不限"变成只跑一条）
-                if req_limit > 0 and self._client.daily_count >= req_limit:
+                if req_limit > 0 and client.daily_count >= req_limit:
                     self._log("warning", "当日请求配额已用尽，提前结束本轮扫描")
                     break
-                self._scan_thread(tid, out)
-                if self._store.thread_status(tid) == ST_PARSED:
+                self._scan_thread(tid, out, store=store, client=client)
+                if store.thread_status(tid) == ST_PARSED:
                     processed.append(tid)
                 # 失败即停：连续失败达到阈值立刻终止本轮，不再继续消耗配额与请求。
                 # 之前只在循环结束后判断，会先打满 budget 次失败请求才停，白白浪费一整天额度。
-                if int(self._store.summary().get("consecutive_failures") or 0) >= max(
+                if int(store.summary().get("consecutive_failures") or 0) >= max(
                     1, int(self._failure_limit)
                 ):
                     self._log("warning", "连续失败达到上限，提前终止本轮扫描")
                     break
-            out["sample_size"] = len(self._store.history())
+            out["sample_size"] = len(store.history())
             if bootstrapping:
                 self._log(
                     "info",
@@ -2044,7 +2062,7 @@ class Sbzbjz(_PluginBase):
                 )
 
             result = strategy.suggest(
-                self._store.history(),
+                store.history(),
                 window=self._window,
                 enabled_plays=self._plays,
                 miss_threshold=self._miss_threshold,
@@ -2076,12 +2094,12 @@ class Sbzbjz(_PluginBase):
                         self._log("warning", "有建议但没有本轮新解析的帖子，本轮不参与")
                     else:
                         formhash = self._formhash_cache.get(target) or find_formhash(
-                            self._client.fetch_thread(target, forumid=self._forumids[0])
+                            client.fetch_thread(target, forumid=self._forumids[0])
                         )
                         if not formhash:
                             self._log("warning", f"帖子 {target} 找不到 formhash，跳过下注")
                         else:
-                            ok2, reason2 = self._store.check_risk(
+                            ok2, reason2 = store.check_risk(
                                 max_bets_per_day=self._max_bets_per_day,
                                 max_stake_per_day=self._max_stake_per_day,
                                 stop_loss=self._stop_loss,
@@ -2091,14 +2109,14 @@ class Sbzbjz(_PluginBase):
                             if not ok2:
                                 self._log("warning", f"下注前风控拦截：{reason2}")
                             else:
-                                self._client.reply_bet(
+                                client.reply_bet(
                                     target,
                                     str(result.get("bet_text") or ""),
                                     formhash,
                                     forumid=self._forumids[0],
                                 )
                                 # 回帖成功之后才记账，失败绝不记成已下注
-                                self._store.record_bet(
+                                store.record_bet(
                                     target,
                                     str(result.get("play") or ""),
                                     int(result.get("amount") or 0),
@@ -2111,36 +2129,36 @@ class Sbzbjz(_PluginBase):
                                     }
                                 )
                                 if self._mark_notice_read:
-                                    self._mark_read_best_effort(formhash)
+                                    self._mark_read_best_effort(formhash, store=store, client=client)
 
-            fail_after = int(self._store.summary().get("consecutive_failures") or 0)
+            fail_after = int(store.summary().get("consecutive_failures") or 0)
             if fail_after > fail_before and fail_after >= max(1, int(self._failure_limit)):
                 reason_fail = f"连续失败 {fail_after} 次，已停止当日任务"
-                self._store.halt_day(reason_fail)
+                store.halt_day(reason_fail)
                 return self._finish(out, False, reason_fail)
             if fail_after <= fail_before:
                 # 仅当本轮无新增失败才清零；否则"每轮清零"会让 failure_limit 永远触发不了
-                self._store.reset_failures()
-            self._store.touch_run()
+                store.reset_failures()
+            store.touch_run()
             return self._finish(out, True, "本轮完成")
         except AuthError as exc:
-            self._store.record_error(f"Cookie 失效：{exc}")
-            self._store.halt_day("站点 Cookie 失效，需重新登录")
+            store.record_error(f"Cookie 失效：{exc}")
+            store.halt_day("站点 Cookie 失效，需重新登录")
             return self._finish(out, False, f"Cookie 失效：{exc}")
         except QuotaExceeded as exc:
-            self._store.halt_day("当日请求配额已用尽")
+            store.halt_day("当日请求配额已用尽")
             return self._finish(out, False, f"请求配额已用尽：{exc}")
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
             try:
-                self._store.record_error(message)
+                store.record_error(message)
             except Exception:
                 pass
             self._log("error", f"轮次异常：{message}\n{traceback.format_exc()[-800:]}")
             try:
-                failures = int(self._store.summary().get("consecutive_failures") or 0)
+                failures = int(store.summary().get("consecutive_failures") or 0)
                 if failures >= max(1, int(self._failure_limit)):
-                    self._store.halt_day(f"连续失败 {failures} 次，自动停止当日任务")
+                    store.halt_day(f"连续失败 {failures} 次，自动停止当日任务")
             except Exception:
                 pass
             return self._finish(out, False, message)
@@ -2148,9 +2166,9 @@ class Sbzbjz(_PluginBase):
             with self._lock:
                 self._running = False
                 need_catchup = bool(self._catchup_pending)
-            if self._store is not None:
+            if store is not None:
                 try:
-                    self._store.save()
+                    store.save()
                 except Exception as exc:
                     self._log("warning", f"轮次落盘失败：{exc}")
             # 当前长轮次刚释放锁，立刻补跑一轮实时采集。
@@ -2174,10 +2192,14 @@ class Sbzbjz(_PluginBase):
             except Exception as exc:
                 self._log("warning", f"启动补跑失败：{exc}")
 
-    def _mark_read_best_effort(self, formhash: str = "") -> None:
+    def _mark_read_best_effort(self, formhash: str = "", store=None, client=None) -> None:
         """标记已读是清洁工作，失败只记 debug，绝不影响主流程。"""
+        store = store if store is not None else self._store
+        client = client if client is not None else self._client
+        if store is None or client is None:
+            return
         try:
-            self._client.mark_notice_read(formhash=formhash)
+            client.mark_notice_read(formhash=formhash)
         except Exception as exc:
             self._log("debug", f"标记已读跳过：{exc}")
 

@@ -745,5 +745,49 @@ class TestCatchupAndLayout(unittest.TestCase):
         self.assertIn("text-align:left", html)
 
 
+class TestStoreNullSafety(unittest.TestCase):
+    """轮次进行中保存配置会置空 self._store，不能因此崩溃（曾触发 'NoneType'.thread_status）。"""
+
+    def setUp(self) -> None:
+        self.plugin = sbzbjz.Sbzbjz()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = store.Store(self._tmp.name)
+        self.store.load()
+        self.plugin._enabled = True
+        self.plugin._store = self.store
+        self.plugin._client = _FakeClient()
+        self.plugin._notify = False
+        self.plugin._only_notify = True
+
+    def tearDown(self) -> None:
+        self.plugin.stop_service()
+        self._tmp.cleanup()
+
+    def test_run_round_graceful_when_store_none(self) -> None:
+        p = self.plugin
+        p._store = None
+        p._client = None
+        out = p._run_round("manual")
+        self.assertFalse(out.get("ok"))
+        self.assertIn("未初始化", str(out.get("message")))
+
+    def test_run_round_snapshot_survives_store_nulled_mid_round(self) -> None:
+        p = self.plugin
+        orig = self.store.thread_status
+
+        def null_then_status(tid: int) -> str | None:
+            p._store = None  # 模拟并发保存配置把实例引用置空
+            return orig(tid)
+
+        self.store.thread_status = null_then_status  # type: ignore[assignment]
+        try:
+            p._run_round("manual")
+        except Exception as exc:  # pragma: no cover - 失败时给出明确信息
+            self.fail(f"轮次中途 store 被置空不应崩溃：{type(exc).__name__}: {exc}")
+        self.assertIsNone(p._store, "前置条件：模拟确实把 self._store 置空了")
+        self.assertIn("trigger", p._last_result or {})
+        self.assertTrue(p._last_result.get("ok"), p._last_result)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
