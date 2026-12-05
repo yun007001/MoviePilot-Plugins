@@ -51,7 +51,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.14"
+__version__ = "0.2.15"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -145,6 +145,15 @@ DRAW_MARKS = (0, 30)
 DEFAULT_BOOTSTRAP_SIZE = 250
 MIN_BOOTSTRAP_SIZE = 200
 MAX_BOOTSTRAP_SIZE = 300
+
+#: 通知范围。默认 ``important``：只在「中奖」和「出错」时推一条，
+#: 每轮的建议/跳过一律不推——建议每半小时刷一次，只会被当噪音划走。
+NOTIFY_SCOPE_IMPORTANT = "important"
+#: 兼容旧行为：每轮都推建议。
+NOTIFY_SCOPE_ALL = "all"
+#: 同一句错误文案在多少秒内不重复推送。一轮接一轮的同类失败（例如站点
+#: 502、Cookie 失效）只该提醒一次，而不是每 5 分钟响一次。
+ERROR_NOTICE_INTERVAL = 1800
 
 
 def _now() -> datetime:
@@ -461,6 +470,10 @@ class Sbzbjz(_PluginBase):
         # ---- 开关类 ----
         self._enabled = False
         self._notify = True
+        #: 通知范围：``important``＝只在中奖/出错时推（默认）；``all``＝每轮都推建议
+        self._notify_scope = NOTIFY_SCOPE_IMPORTANT
+        #: (最近一次出错文案, 推送时刻)，同一句话在 ERROR_NOTICE_INTERVAL 内不重复推
+        self._error_notice_state: Tuple[str, float] = ("", 0.0)
         self._only_notify = False
         self._auto_bet = True
         self._dry_run = False
@@ -617,6 +630,9 @@ class Sbzbjz(_PluginBase):
 
         self._enabled = _as_bool(cfg.get("enabled"), False)
         self._notify = _as_bool(cfg.get("notify"), True)
+        scope = str(cfg.get("notify_scope") or NOTIFY_SCOPE_IMPORTANT).strip().lower()
+        # 旧配置里没有这个键 → 落到 important（只在重要事件推），不会突然刷屏
+        self._notify_scope = scope if scope in (NOTIFY_SCOPE_IMPORTANT, NOTIFY_SCOPE_ALL) else NOTIFY_SCOPE_IMPORTANT
         self._only_notify = _as_bool(cfg.get("only_notify"), False)
         self._auto_bet = _as_bool(cfg.get("auto_bet"), True)
         self._dry_run = _as_bool(cfg.get("dry_run"), False)
@@ -968,7 +984,19 @@ class Sbzbjz(_PluginBase):
                 "title": "发送通知",
                 "type": "switch",
                 "default": self._notify,
-                "tooltip": "每轮分析结果通过宿主消息通道推送",
+                "tooltip": "总开关。关闭后中奖与出错也不再推送",
+            },
+            {
+                "id": "notify_scope",
+                "title": "通知范围",
+                "type": "select",
+                "single": True,
+                "default": self._notify_scope,
+                "options": [
+                    {"title": "仅中奖与出错（推荐）", "value": NOTIFY_SCOPE_IMPORTANT},
+                    {"title": "每轮都推建议", "value": NOTIFY_SCOPE_ALL},
+                ],
+                "tooltip": "默认只在中奖、出错时各推一条；每轮的建议不推，避免几十条同样的话刷屏",
             },
             {
                 "id": "only_notify",
@@ -1228,6 +1256,7 @@ class Sbzbjz(_PluginBase):
         default: Dict[str, Any] = {
             "enabled": self._enabled,
             "notify": self._notify,
+            "notify_scope": self._notify_scope,
             "only_notify": self._only_notify,
             "auto_bet": self._auto_bet,
             "dry_run": self._dry_run,
@@ -1818,12 +1847,45 @@ class Sbzbjz(_PluginBase):
             return False, "读不到站点 Cookie"
         return True, ""
 
+    def _find_pending_target(self, candidates, client=None) -> int:
+        """按列表顺序确认「尚未开奖、可下注」的帖子，返回 tid；找不到返回 0。
+
+        为什么需要这层兜底：``_scan_thread`` 只在本轮**预算内**扫到的帖子里
+        记录 bet_targets，而待扫队列是 ``random.shuffle`` 过的。样本一多，
+        整轮可能都碰不到那条正在接受下注的新帖，于是就出现「有建议、没地方
+        回帖、静默不下注」——这正是用户反复看到的那个现象。
+
+        这里按列表页顺序（最新在前）补确认最多 3 条，命中即返回，并顺手缓存
+        formhash，真正回帖时不必再请求一次。
+        """
+        client = client if client is not None else self._client
+        if client is None:
+            return 0
+        for tid in [int(t) for t in list(candidates or [])[:3] if int(t) > 0]:
+            try:
+                raw = client.fetch_thread(tid, forumid=self._forumids[0])
+            except (AuthError, QuotaExceeded):
+                raise
+            except Exception as exc:
+                self._log("warning", f"确认帖子 {tid} 能否下注失败：{exc}")
+                continue
+            formhash = find_formhash(raw)
+            if formhash:
+                self._formhash_cache[tid] = formhash
+            if parsers.looks_pending(raw):
+                self._log("info", f"兜底找到可下注帖 {tid}（尚未开奖）")
+                return tid
+        return 0
+
     def _finish(self, out: Dict[str, Any], ok: bool, message: str) -> Dict[str, Any]:
         out["ok"] = bool(ok)
         out["message"] = str(message)
         out["finished_at"] = _fmt_dt(_now())
         self._last_result = out
         self._last_error = "" if ok else str(message)
+        # 只在「插件在跑却出问题」时推；没启用就不吵（那条不是错误，是状态）。
+        if not ok and self._enabled:
+            self._notify_error(str(message))
         self._log(
             "info" if ok else "warning",
             "轮次结束：{}（扫描 {}，新增 {}，结算 {})".format(
@@ -1904,6 +1966,9 @@ class Sbzbjz(_PluginBase):
             store.record_settle(tid, result[0], result[1])
             settled += 1
             self._log("info", f"帖子 {tid} 已结算：{result[0]} {result[1]} 魔力")
+            # 只在真正中奖时推一条；输的那局静默，避免每局都响一次。
+            if result[0] == "win":
+                self._notify_win(item, result[1], store=store)
         return settled
 
     def _scan_thread(self, tid: int, out: Dict[str, Any], store=None, client=None) -> None:
@@ -1966,8 +2031,10 @@ class Sbzbjz(_PluginBase):
             "action": strategy.ACTION_SKIP,
             "bets": [],
             "notice": "",
-            # 本轮发现的「尚未开奖、可回复下注」的帖子 (draw_at, tid)，按开奖时间取最新。
+            # (draw_at, tid)，本轮扫到的「尚未开奖、可回复」的帖子
             "bet_targets": [],
+            # 列表页顺序（最新帖在前）的前几个 tid，下注兜底用
+            "recent_tids": [],
         }
         with self._lock:
             if self._running:
@@ -2045,8 +2112,13 @@ class Sbzbjz(_PluginBase):
                     self._tids_backlog = self._discover_tids(page_limit, client=client)
                     self._log("info", f"样本补齐：列表发现 {len(self._tids_backlog)} 条待解析帖子")
                 tids = self._tids_backlog
+                recent_tids = list(tids)
             else:
                 tids = self._discover_tids(page_limit, client=client)
+                recent_tids = list(tids)
+            # 列表页顺序是「最新帖在前」。留前几个给下注兜底：本轮预算若没扫到
+            # 未开奖帖，就靠它们再确认一次，否则会出现「有建议却没地方回帖」。
+            out["recent_tids"] = recent_tids[:5]
             fresh = [tid for tid in tids if store.thread_status(tid) is None]
             # 顺序随机，降低被识别为固定脚本的概率；限速由客户端 Throttle 负责
             random.shuffle(fresh)
@@ -2100,8 +2172,11 @@ class Sbzbjz(_PluginBase):
             }
             notice = strategy.format_notice(result)
             out["notice"] = notice
-            if self._notify:
-                self._push_notice("逮顺捉豹", notice)
+            # 默认（important）不推每轮建议：同样的句式一天几十条，只会被划走。
+            # 想逐轮看建议就把「通知范围」改成「每轮都推建议」。
+            out["notice_pushed"] = False
+            if self._notify and self._notify_scope == NOTIFY_SCOPE_ALL:
+                out["notice_pushed"] = self._push_notice("逮顺捉豹", notice)
 
             if result.get("action") == strategy.ACTION_BET:
                 can_bet, why = self._can_bet()
@@ -2111,12 +2186,13 @@ class Sbzbjz(_PluginBase):
                     # 下注目标：本轮发现的「尚未开奖、正在接受下注」的帖子，
                     # 取开奖时间最近（最新）的那一帖。绝不能回复已开奖的历史帖。
                     targets = out.get("bet_targets") or []
-                    if targets:
-                        # (draw_at, tid) 按开奖时间字符串排序，取最新
-                        targets_sorted = sorted(targets, key=lambda x: x[0])
-                        target = targets_sorted[-1][1]
-                    else:
-                        target = 0
+                    # (draw_at, tid) 按开奖时间字符串排序，取最新
+                    target = sorted(targets, key=lambda x: x[0])[-1][1] if targets else 0
+                    if not target:
+                        # 兜底：本轮预算是随机顺序扫的，很可能整轮都没碰到那条
+                        # 正在接受下注的新帖。按列表页顺序（最新在前）再确认几条，
+                        # 别让「有建议」和「能下注」因为抽样而错开。
+                        target = self._find_pending_target(out.get("recent_tids") or [], client)
                     if not target:
                         self._log(
                             "warning",
@@ -2232,6 +2308,54 @@ class Sbzbjz(_PluginBase):
             client.mark_notice_read(formhash=formhash)
         except Exception as exc:
             self._log("debug", f"标记已读跳过：{exc}")
+
+    def _notify_win(self, item: Dict[str, Any], amount: int, store=None) -> bool:
+        """中奖通知：一条讲清「哪一注、赢多少、今天总账」。
+
+        只在结算结果为 ``win`` 时由 :meth:`_settle_pending` 调用；
+        输掉的局一律不推——中奖要报，输钱不用每局提醒一遍。
+        """
+        if not self._notify:
+            return False
+        play = str((item or {}).get("play") or "")
+        play_name = strategy.PLAY_NAMES.get(play, play or "未知玩法")
+        bet = int((item or {}).get("bet") or 0)
+        tid = int((item or {}).get("tid") or 0)
+        lines = [f"【逮顺捉豹】中奖 +{int(amount)} 魔力"]
+        lines.append(f"帖子 {tid}：{play_name} {bet} 命中" if tid else f"{play_name} {bet} 命中")
+        try:
+            if store is not None:
+                day = store.summary().get("day") or {}
+                lines.append(
+                    "今日 {wins} 中 / {losses} 负，净 {profit:+d} 魔力".format(
+                        wins=int(day.get("wins") or 0),
+                        losses=int(day.get("losses") or 0),
+                        profit=int(day.get("profit") or 0),
+                    )
+                )
+        except Exception as exc:
+            self._log("debug", f"中奖通知取今日战绩失败：{exc}")
+        self._log("info", f"中奖推送：{play_name} {bet} +{int(amount)}")
+        return self._push_notice("逮顺捉豹 · 中奖", "\n".join(lines))
+
+    def _notify_error(self, message: str) -> bool:
+        """出错通知：同一句文案 ``ERROR_NOTICE_INTERVAL`` 秒内只推一次。
+
+        站点抽风时一轮接一轮地失败，每轮都推就等于刷屏；这里按文案去重，
+        同一类错误半小时只提醒一次，换了错误（例如从 502 变成 Cookie 失效）会立刻再推。
+        """
+        if not self._notify or not message:
+            return False
+        text = str(message).strip()
+        if not text:
+            return False
+        now = time.monotonic()
+        last_text, last_at = getattr(self, "_error_notice_state", ("", 0.0))
+        if text == last_text and (now - last_at) < ERROR_NOTICE_INTERVAL:
+            self._log("debug", "同类错误已提示过，本轮不重复推送")
+            return False
+        self._error_notice_state = (text, now)
+        return self._push_notice("逮顺捉豹 · 出错", f"本轮没跑成功：{text}")
 
     def _push_notice(self, title: str, text: str) -> bool:
         """通过宿主消息通道推送。宿主没提供通道时只写日志。"""

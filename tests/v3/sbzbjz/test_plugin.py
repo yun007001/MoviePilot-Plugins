@@ -104,6 +104,13 @@ class TestParsers(unittest.TestCase):
         with self.assertRaises(parsers.ParseError):
             parsers.extract_roll("本轮开奖时间: 2026-12-05 07:47:40")
 
+    def test_looks_pending_ignores_other_brackets(self) -> None:
+        # 站点页面上「【公告】」之类的方括号到处都是；拿它当「已开奖」信号，
+        # 未开奖帖会被误标成 ST_FAILED 永久拉黑，下注目标就恒为空。
+        self.assertTrue(parsers.looks_pending("本轮开奖时间: 2026-12-05 15:00:00 【公告】请勿灌水"))
+        self.assertFalse(parsers.looks_pending("本轮开奖时间: 2026-12-05 06:41:15 【 大 2,3,4 】"))
+        self.assertFalse(parsers.looks_pending("这是个与骰子无关的公告"))
+
     def test_settle_optional_and_strict(self) -> None:
         self.assertIsNone(parsers.try_extract_settle("尚未开奖"))
         raw = (
@@ -424,7 +431,7 @@ class TestPlugin(unittest.TestCase):
             for w in col["content"]
             if w["component"] == "VSelect"
         ]
-        self.assertEqual(select_models, ["site_name", "plays"])
+        self.assertEqual(select_models, ["notify_scope", "site_name", "plays"])
 
     def test_page_and_api(self) -> None:
         elements = self.plugin.get_page()
@@ -921,6 +928,86 @@ class TestPaging(unittest.TestCase):
         # 若无队列复用，4 轮会翻 4×4=16 页；复用后最多 2 次发现（首轮 + 收尾）= 8 页。
         self.assertLessEqual(len(self.client.pages), 8, f"实际翻页次数 {self.client.pages}")
         self.assertEqual(len(self.store.history()), 60, "三页 60 帖应全部解析落盘")
+
+
+# ---------------------------------------------------------------------------
+# 通知策略：默认只在中奖 / 出错时推，每轮建议不推
+# ---------------------------------------------------------------------------
+
+
+class TestNotifyPolicy(unittest.TestCase):
+    def setUp(self) -> None:
+        self.plugin = sbzbjz.Sbzbjz()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = store.Store(self._tmp.name)
+        self.store.load()
+        self.client = _FakeClient()
+        self.plugin._enabled = True
+        self.plugin._store = self.store
+        self.plugin._client = self.client
+        self.plugin._notify = True
+        self.pushed: list[dict] = []
+        self.plugin.post_message = lambda **kw: self.pushed.append(kw)
+
+    def tearDown(self) -> None:
+        self.plugin.stop_service()
+        self._tmp.cleanup()
+
+    def _arm_bet(self) -> None:
+        """配好「会出手且有可回帖目标」的一轮。"""
+        self.plugin._cookie = "cdb_sid=test123"
+        self.plugin._miss_threshold = {dice.SHUNZI: 0, dice.BAOZI: 0}
+        self.plugin._min_sample = 1
+        self.plugin._min_bet = 500
+        self.plugin._max_bet = 500
+        self.client.pending_tid = 888
+
+    def test_default_scope_pushes_nothing_on_normal_round(self) -> None:
+        """有建议、也真的下注了，但默认一条消息都不推。"""
+        self._arm_bet()
+        self.assertEqual(self.plugin._notify_scope, sbzbjz.NOTIFY_SCOPE_IMPORTANT)
+        out = self.plugin._run_round("test")
+        self.assertTrue(out["ok"], out["message"])
+        self.assertEqual(out["action"], strategy.ACTION_BET)
+        self.assertEqual(len(self.client.replies), 1, "建议即下注：应当真的回帖")
+        self.assertEqual(self.pushed, [], "常规轮次不该推送任何消息")
+
+    def test_scope_all_pushes_round_notice(self) -> None:
+        """显式要求「每轮都推建议」时才恢复旧行为。"""
+        self._arm_bet()
+        self.plugin._notify_scope = sbzbjz.NOTIFY_SCOPE_ALL
+        out = self.plugin._run_round("test")
+        self.assertTrue(out["ok"], out["message"])
+        self.assertEqual(len(self.pushed), 1)
+        self.assertIn("建议", self.pushed[0]["text"])
+
+    def test_win_pushes_but_lose_is_silent(self) -> None:
+        self.store.record_bet(900, dice.BAOZI, 500)
+        self.store.record_bet(901, dice.SHUNZI, 500)
+
+        def fake_fetch(tid: int, page: int = 1, **_kwargs: object) -> str:
+            self.client.daily_count += 1
+            return "评分总和: +780" if tid == 900 else "评分总和: -500"
+
+        self.client.fetch_thread = fake_fetch  # type: ignore[method-assign]
+        settled = self.plugin._settle_pending(store=self.store, client=self.client)
+        self.assertEqual(settled, 2)
+        self.assertEqual(len(self.pushed), 1, "只有中奖那局该推")
+        self.assertIn("中奖", self.pushed[0]["title"])
+        self.assertIn("+780", self.pushed[0]["text"])
+
+    def test_error_notice_is_deduped(self) -> None:
+        self.plugin._notify_error("站点返回 502")
+        self.plugin._notify_error("站点返回 502")
+        self.assertEqual(len(self.pushed), 1, "同一句错误半小时内只提醒一次")
+        self.plugin._notify_error("Cookie 已失效")
+        self.assertEqual(len(self.pushed), 2, "换了错误类型要立刻推")
+
+    def test_notify_off_silences_everything(self) -> None:
+        self.plugin._notify = False
+        self.plugin._notify_error("站点返回 502")
+        self.plugin._notify_win({"tid": 1, "play": dice.BAOZI, "bet": 500}, 780, store=self.store)
+        self.assertEqual(self.pushed, [])
 
 
 if __name__ == "__main__":
