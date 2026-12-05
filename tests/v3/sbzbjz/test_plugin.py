@@ -111,6 +111,29 @@ class TestParsers(unittest.TestCase):
         self.assertFalse(parsers.looks_pending("本轮开奖时间: 2026-12-05 06:41:15 【 大 2,3,4 】"))
         self.assertFalse(parsers.looks_pending("这是个与骰子无关的公告"))
 
+    def test_parse_open_target_picks_only_unsettled_row(self) -> None:
+        """现抓列表里挑「唯一在收注」的帖：已开奖的行必须跳过。
+
+        站点的规则很简单——开奖即锁帖，并在标题补上 ``【 大 6,4,6 】``。
+        所以「有本轮开奖时间、却没有骰子结果」的那一行就是可下注帖；
+        多行命中时取 tid 最大的（板块里最新那一帖）。
+        """
+        html = (
+            '<tr><td><a href="forums.php?action=viewtopic&forumid=71&topicid=86299">'
+            "本轮开奖时间: 2026-12-05 17:53:01 【 大 5,1,6 】</a></td></tr>"
+            '<tr><td><a href="forums.php?action=viewtopic&forumid=71&topicid=86300">'
+            "本轮开奖时间: 2026-12-05 18:04:02</a></td></tr>"
+        )
+        self.assertEqual(parsers.parse_open_target(html), 86300)
+
+        # 全是已开奖的行 = 此刻没有可下注帖，返回 0，绝不瞎猜一个
+        settled = (
+            '<tr><td><a href="forums.php?action=viewtopic&forumid=71&topicid=86299">'
+            "本轮开奖时间: 2026-12-05 17:53:01 【 大 5,1,6 】</a></td></tr>"
+        )
+        self.assertEqual(parsers.parse_open_target(settled), 0)
+        self.assertEqual(parsers.parse_open_target(""), 0)
+
     def test_settle_optional_and_strict(self) -> None:
         self.assertIsNone(parsers.try_extract_settle("尚未开奖"))
         raw = (
@@ -495,8 +518,10 @@ class _FakeClient:
         self.daily_count = 0
         self.replies: list[tuple[int, str, str]] = []
         self.html = (
+            "<tr><td>"
             '<a href="forums.php?action=viewtopic&forumid=71&topicid=777">'
             "本轮开奖时间: 2026-12-05 06:41:15 【 大 2,3,4 】</a>"
+            "</td></tr>"
         )
         # 可选：列表页里追加一个「尚未开奖」的帖子，作为下注目标。
         self.pending_tid: int | None = None
@@ -514,6 +539,8 @@ class _FakeClient:
         # 回帖响应正文。None＝正常成功（返回页里带本次回复正文）；
         # 赋成错误页 / 表单页就能验证「被拒或没回显一律不记账」。
         self.reply_response: str | None = None
+        # 按 tid 指定的回帖响应（用来模拟「这一帖已锁定、下一帖能发」）
+        self.reply_response_by_tid: dict[int, str] = {}
         # 分类计数：daily_count 里还混着账户刷新等请求，断言时不好用。
         self.list_pages: list[int] = []
         self.thread_tids: list[int] = []
@@ -524,8 +551,10 @@ class _FakeClient:
         html = self.html
         if self.pending_tid:
             html += (
+                "<tr><td>"
                 f'<a href="forums.php?action=viewtopic&forumid=71&topicid={self.pending_tid}">'
                 f"本轮开奖时间: {self.pending_draw}</a>"
+                "</td></tr>"
             )
         return html
 
@@ -564,6 +593,8 @@ class _FakeClient:
     def reply_bet(self, tid: int, message: str, formhash: str, **_kwargs: object) -> str:
         self.daily_count += 1
         self.replies.append((tid, message, formhash))
+        if tid in self.reply_response_by_tid:
+            return self.reply_response_by_tid[tid]
         if self.reply_response is not None:
             return self.reply_response
         # 成功的正常样子：提交后跳到帖子页，新楼层就在返回页里
@@ -703,11 +734,13 @@ class TestPlugin(unittest.TestCase):
         self.assertEqual(len(out["bets"]), 1)
 
     def test_bets_even_when_thread_page_has_no_formhash(self) -> None:
-        """回归：站点把回复区做成 AJAX 面板时，帖子页 HTML 里没有 formhash。
+        """回归：帖子页没有 formhash 也必须**立刻**发出回帖，不许先去翻别的页面。
 
-        2026-12-05 的真实故障就是这个——日志连续十几轮敲
-        「帖子 86291 找不到 formhash，跳过下注」，目标帖明明找对了，
-        却永远发不出去。修法是换一个已登录页面把 formhash 取回来。"""
+        2026-12-05 实测：为了凑令牌，下注前要多发 3~4 个请求
+        （17:53:16 抓回复页 → 17:54:36 才回帖，整整 80 秒），等令牌拿到，
+        目标帖早被站点锁定开奖了。本站在整站都不渲染 formhash，正确做法是
+        **空令牌直接发**；只有真被令牌类错误拒绝时，才回头去找令牌。
+        """
         self.plugin._cookie = "cdb_sid=test123"
         self.plugin._miss_threshold = {dice.SHUNZI: 0, dice.BAOZI: 0}
         self.plugin._min_sample = 1
@@ -722,42 +755,52 @@ class TestPlugin(unittest.TestCase):
         self.assertEqual(len(self.client.replies), 1, "帖子页没有表单也必须能发出去")
         tid, _message, formhash = self.client.replies[0]
         self.assertEqual(tid, 888)
-        self.assertEqual(formhash, self.client.home_formhash)
-        self.assertIn("index.php", self.client.home_calls)
+        self.assertEqual(formhash, "", "空令牌直接发，不为凑令牌多跑请求")
+        self.assertEqual(len(out["bets"]), 1)
+        self.assertEqual(self.client.reply_page_calls, [], "下注前不该抓回复表单页")
 
     def test_formhash_comes_from_reply_page_first(self) -> None:
         """回归：实站帖子页 / index.php / usercp.php 全都不含 formhash。
 
         2026-12-05 的日志三页都是「全文一次都没出现 formhash 字样」，
         说明站点只在**回复表单页**（``?action=reply``）渲染令牌。
-        这里把三处都置空、只给回复页一个令牌，验证插件会去那一页取。
+        这里把三处都置空、只给回复页一个令牌，验证取令牌会先去那一页。
         """
-        self.plugin._cookie = "cdb_sid=test123"
-        self.plugin._miss_threshold = {dice.SHUNZI: 0, dice.BAOZI: 0}
-        self.plugin._min_sample = 1
-        self.plugin._min_bet = 500
-        self.plugin._max_bet = 500
-        self.client.pending_tid = 888
         self.client.thread_has_formhash = False
         self.client.home_formhash = ""
         self.client.reply_formhash = "beef1234cafe"
 
-        out = self.plugin._run_round("test")
+        token = self.plugin._ensure_formhash(888, self.client)
 
-        self.assertTrue(out["ok"], out["message"])
-        self.assertEqual(len(self.client.replies), 1)
-        tid, _message, formhash = self.client.replies[0]
-        self.assertEqual(tid, 888)
-        self.assertEqual(formhash, "beef1234cafe", "必须用回复表单页上的令牌")
+        self.assertEqual(token, "beef1234cafe", "必须用回复表单页上的令牌")
         self.assertIn(888, self.client.reply_page_calls)
-        # 回复页命中就不要再跑后面的兜底链（index.php 那一次是账户资料刷新，不算）
+        # 回复页命中就不要再跑后面的兜底链
         self.assertNotIn("usercp.php", self.client.home_calls)
 
-    def test_bet_attempted_even_without_any_formhash(self) -> None:
-        """一处令牌都拿不到时也必须真发一次，而不是静默跳过下注。
+    def test_formhash_absent_stops_further_hunting(self) -> None:
+        """一处都找不到时记下「本站没有令牌」，之后不再重复白跑请求。
 
-        只有真发出去，站点才会回「来路不明 / formhash 不正确」这类原话；
-        本地静默跳过则永远不知道是「站点不校验令牌」还是「页面不给令牌」。
+        2026-12-05 实测：为了找 formhash，每注要多发 3-4 个请求（17:53:16 抓
+        回复页 → 17:54:36 才把回帖发出去），80 秒的延迟正好让帖子被自动锁定。
+        """
+        self.client.thread_has_formhash = False
+        self.client.home_formhash = ""
+        self.client.reply_formhash = ""
+
+        self.assertEqual(self.plugin._ensure_formhash(888, self.client), "")
+        self.assertTrue(self.plugin._formhash_absent, "找不到就要记住，别每注重来")
+
+        before = len(self.client.reply_page_calls) + len(self.client.home_calls)
+        self.assertEqual(self.plugin._ensure_formhash(889, self.client), "")
+        after = len(self.client.reply_page_calls) + len(self.client.home_calls)
+        self.assertEqual(before, after, "记下之后不许再发请求")
+
+    def test_bet_attempted_even_without_any_formhash(self) -> None:
+        """没有令牌也要**立刻**发出去，不许为了找令牌先白跑几趟。
+
+        2026-12-05 的教训：为了找 formhash，每注先抓回复页、帖子页、index.php、
+        usercp.php（限速 10-30 秒一次），17:53:16 开始、17:54:36 才发出去，
+        帖子在这 80 秒里被自动锁定，回帖全被拒。所以「先发、被拒再找令牌」。
         """
         self.plugin._cookie = "cdb_sid=test123"
         self.plugin._miss_threshold = {dice.SHUNZI: 0, dice.BAOZI: 0}
@@ -775,6 +818,10 @@ class TestPlugin(unittest.TestCase):
         self.assertEqual(len(self.client.replies), 1, "空令牌也要发一次")
         self.assertEqual(self.client.replies[0][2], "")
         self.assertEqual(len(out["bets"]), 1)
+        # 关键：下注前不许为了令牌去抓回复页（那几趟就是 80 秒延迟的来源）
+        self.assertEqual(
+            self.client.reply_page_calls, [], "下注前不该先去抓回复表单页"
+        )
 
     def test_rejected_reply_is_never_booked_as_bet(self) -> None:
         """站点回一张红字错误页（HTTP 200）时，绝不能记成「已下注」。"""
@@ -795,6 +842,36 @@ class TestPlugin(unittest.TestCase):
         self.assertEqual(out["bets"], [], "被拒的回帖不能算已下注")
         self.assertEqual(self.store.day_snapshot()["bets"], 0)
         self.assertIn("回帖被拒", self.store.summary()["last_error"])
+
+    def test_locked_target_rolls_forward_to_next_tid(self) -> None:
+        """目标帖已被锁定（= 刚开奖）时，顺延到下一帖再发一次。
+
+        2026-12-05 的真实日志：插件往 86300 回帖，站点答「该主题已被锁定」。
+        话题 id 是连号的，开奖即锁帖，下一号正是新一轮——所以被锁不该直接
+        放弃这一轮，而应该换下一帖重发。这是「有建议但站点没回复」的最后
+        一道保险。
+        """
+        self.plugin._cookie = "cdb_sid=test123"
+        self.plugin._miss_threshold = {dice.SHUNZI: 0, dice.BAOZI: 0}
+        self.plugin._min_sample = 1
+        self.plugin._min_bet = 500
+        self.plugin._max_bet = 500
+        self.client.pending_tid = 888
+        self.client.reply_response_by_tid[888] = (
+            '<td class="text"><b>对不起</b><br />该主题已被锁定，无法回复。</td>'
+        )
+
+        out = self.plugin._run_round("test")
+
+        self.assertTrue(out["ok"], out["message"])
+        self.assertEqual(
+            [tid for tid, _m, _f in self.client.replies],
+            [888, 889],
+            "被锁后要顺延到 889 重试",
+        )
+        self.assertEqual(len(out["bets"]), 1)
+        self.assertEqual(out["bets"][0]["tid"], 889, "记账记在真正发出去的那一帖")
+        self.assertEqual(self.store.day_snapshot()["bets"], 1)
 
     def test_bootstrap_then_incremental(self) -> None:
         """首轮补齐中；样本达标后只翻列表页，不再重复抓老帖详情。"""

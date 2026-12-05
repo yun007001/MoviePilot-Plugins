@@ -56,7 +56,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.20"
+__version__ = "0.2.21"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -550,6 +550,9 @@ class Sbzbjz(_PluginBase):
         self._probed: set[str] = set()
         # compose 表单（浏览器真正提交的那一张）只打一次，避免刷屏
         self._probed_compose: bool = False
+        # 站点整站都不渲染 formhash 时置 True，之后直接用空令牌下注，
+        # 省掉每注 3-4 次白跑的请求（那 80 秒延迟会让帖子先被自动锁定）
+        self._formhash_absent: bool = False
         # 样本补齐时缓存的待解析 tid 队列：翻页发现一次，跨轮次慢慢啃，
         # 避免每轮都重翻 20 页列表被限速拖到“一辈子凑不齐 250 条”。
         self._tids_backlog: List[int] = []
@@ -636,6 +639,7 @@ class Sbzbjz(_PluginBase):
             self._formhash_cache.clear()
             self._probed.clear()
             self._probed_compose = False
+            self._formhash_absent = False
         except Exception:
             pass
 
@@ -1911,6 +1915,11 @@ class Sbzbjz(_PluginBase):
         cached = self._formhash_cache.get(key) or self._formhash_cache.get(0)
         if cached:
             return cached
+        # 本站在整站范围内都不渲染 formhash（已用探针连续验证），而空令牌是**能**发出去的。
+        # 所以一旦确认过"哪都找不到"，就不要再为每注白发 3-4 次请求——那 80 秒的
+        # 延迟正是帖子被自动锁定的元凶（17:53:16 抓回复页 → 17:54:36 才发出去）。
+        if self._formhash_absent:
+            return ""
         client = client if client is not None else self._client
         if client is None:
             return ""
@@ -1948,7 +1957,38 @@ class Sbzbjz(_PluginBase):
         # 这条日志要能一眼区分「页面里压根没这个词」和「有但认不出来」，
         # 否则下一轮还是只能靠猜。
         self._log("warning", f"帖子 {key} 取不到 formhash｜" + "；".join(hints))
+        # 全站都没有令牌：记下来，后续直接用空令牌发，别再重复白跑这几趟
+        self._formhash_absent = True
         return ""
+
+    def _pick_open_target(self, client=None) -> int:
+        """**现抓**板块列表，返回此刻唯一还能下注的帖子 id；没有则 0。
+
+        为什么不能复用本轮早先的候选：帖子到点会被自动锁定，而本轮扫描
+        用的列表/详情页可能是几分钟前抓的。2026-12-05 的日志实证——
+
+            17:51:53 抓列表（86300 当时尚未开奖）
+            17:54:36 往 86300 回帖 → 「该主题已被锁定」
+
+        所以下注前必须重新看一次列表：含「本轮开奖」且**没有**骰子结果的那一行
+        才是正在收注的帖子（开奖即锁帖并补上 ``【 大 6,4,6 】``）。
+        """
+        client = client if client is not None else self._client
+        if client is None:
+            return 0
+        try:
+            raw = client.fetch_list(self._forumids[0], page=0)
+        except (AuthError, QuotaExceeded):
+            raise
+        except Exception as exc:
+            self._log("warning", f"现抓列表页失败，改用本轮扫描结果：{exc}")
+            return 0
+        tid = parsers.parse_open_target(raw)
+        if tid:
+            self._log("info", f"现抓列表确认可下注帖：{tid}")
+        else:
+            self._log("warning", "现抓列表里没有可下注帖（本轮都已开奖/锁定）")
+        return tid
 
     def _find_pending_target(self, candidates, client=None) -> int:
         """按列表顺序确认「尚未开奖、可下注」的帖子，返回 tid；找不到返回 0。
@@ -2294,7 +2334,9 @@ class Sbzbjz(_PluginBase):
                     # 取开奖时间最近（最新）的那一帖。绝不能回复已开奖的历史帖。
                     targets = out.get("bet_targets") or []
                     # (draw_at, tid) 按开奖时间字符串排序，取最新
-                    target = sorted(targets, key=lambda x: x[0])[-1][1] if targets else 0
+                    scan_target = sorted(targets, key=lambda x: x[0])[-1][1] if targets else 0
+                    # **现抓列表**优先：本轮扫描用的页面可能已经过期，帖子早已被锁定。
+                    target = self._pick_open_target(client) or scan_target
                     if not target:
                         # 兜底：本轮预算是随机顺序扫的，很可能整轮都没碰到那条
                         # 正在接受下注的新帖。按列表页顺序（最新在前）再确认几条，
@@ -2306,15 +2348,6 @@ class Sbzbjz(_PluginBase):
                             "有建议但本轮没有尚未开奖的帖子可回复，本轮不参与",
                         )
                     else:
-                        formhash = self._ensure_formhash(target, client)
-                        if not formhash:
-                            # 拿不到令牌也**照发一次**：站点到底是「不校验令牌」
-                            # 还是「校验但页面不给」，只有真发一次能区分。失败
-                            # 时下面会把站点原话记进日志，下一轮按证据改，不再猜。
-                            self._log(
-                                "info",
-                                f"帖子 {target} 没拿到 formhash，仍按空令牌尝试回帖",
-                            )
                         ok2, reason2 = store.check_risk(
                             max_bets_per_day=self._max_bets_per_day,
                             max_stake_per_day=self._max_stake_per_day,
@@ -2326,25 +2359,61 @@ class Sbzbjz(_PluginBase):
                             self._log("warning", f"下注前风控拦截：{reason2}")
                         else:
                             bet_text = str(result.get("bet_text") or "")
-                            resp = client.reply_bet(
-                                target,
-                                bet_text,
-                                formhash,
-                                forumid=self._forumids[0],
-                            )
-                            sent, verdict = reply_result(resp, bet_text)
+                            # 目标帖随时可能到点被自动锁定（站点开奖即锁帖）。
+                            # 话题 id 是连号的，被锁就顺延到下一帖——那正是新一轮。
+                            # 只顺延两次，避免在异常情况下连发。
+                            candidates = [target, target + 1, target + 2]
+                            sent = False
+                            last_verdict = ""
+                            for idx, tid_try in enumerate(candidates):
+                                formhash = (
+                                    self._formhash_cache.get(tid_try)
+                                    or self._formhash_cache.get(0)
+                                    or ""
+                                )
+                                resp = client.reply_bet(
+                                    tid_try,
+                                    bet_text,
+                                    formhash,
+                                    forumid=self._forumids[0],
+                                )
+                                sent, verdict = reply_result(resp, bet_text)
+                                if sent:
+                                    target = tid_try
+                                    break
+                                last_verdict = verdict
+                                status = getattr(resp, "status", 0)
+                                final = mask(getattr(resp, "url", "") or "", limit=160)
+                                # 令牌类拒绝才值得去找令牌；本站在整站都不渲染
+                                # formhash，所以正常情况下这里一次都不会触发。
+                                if ("来路不明" in verdict or "formhash" in verdict) and not formhash:
+                                    formhash = self._ensure_formhash(tid_try, client)
+                                    if formhash:
+                                        resp = client.reply_bet(
+                                            tid_try, bet_text, formhash,
+                                            forumid=self._forumids[0],
+                                        )
+                                        sent, verdict = reply_result(resp, bet_text)
+                                        if sent:
+                                            target = tid_try
+                                            break
+                                        last_verdict = verdict
+                                if "锁定" in verdict and idx + 1 < len(candidates):
+                                    # 被锁 = 这一帖已经开奖，换下一帖再来
+                                    self._log(
+                                        "info",
+                                        f"帖子 {tid_try} 已开奖锁定，顺延到 {tid_try + 1} 重试",
+                                    )
+                                    continue
+                                self._log(
+                                    "warning",
+                                    f"帖子 {tid_try} 回帖未被接受（HTTP {status} → {final}）：{verdict}",
+                                )
+                                break
                             if not sent:
                                 # **绝不**把被拒的回帖记成已下注：记了就会让
                                 # 面板盈亏和站点真实流水对不上。
-                                # 同时把 HTTP 状态与最终落点写出来——「302 去了
-                                # login.php」和「原地 200 静默」是两种完全不同的病因。
-                                status = getattr(resp, "status", 0)
-                                final = mask(getattr(resp, "url", "") or "", limit=160)
-                                self._log(
-                                    "warning",
-                                    f"帖子 {target} 回帖未被接受（HTTP {status} → {final}）：{verdict}",
-                                )
-                                store.record_error(f"回帖被拒 tid={target}：{verdict}")
+                                store.record_error(f"回帖被拒 tid={target}：{last_verdict}")
                             else:
                                 # 回帖成功之后才记账，失败绝不记成已下注
                                 store.record_bet(
