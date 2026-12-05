@@ -14,7 +14,9 @@
 
 所以"遗漏 N 期"不代表"该出了"。遗漏回归是赌徒谬误，不是策略。
 本模块保留遗漏统计，是因为需求要展示它、也因为用户可能想看；
-但 :data:`DISCLAIMER` 会随每一条建议一起返回，上层**必须**把它带进通知正文与页面。
+但 :data:`DISCLAIMER` 会随每一条建议一起返回，上层必须把它带进**页面**与
+``/stats`` 接口；通知正文（:func:`format_notice`）按用户要求不再重复这段声明，
+只保留一句结论式的「期望净收益为负」。
 
 为什么不实现马丁格尔
 ------------------
@@ -33,7 +35,8 @@
    比值相同才按返还率更高者（豹子）出手。这样选择真正用到了观测数据，
    而不是每次都固定给豹子。
 5. 上述规则只是**参与节奏**，不是"提高胜率"的方法；概率每局独立且期望为负，
-   这一点由 :data:`DISCLAIMER` 随每条建议一并送达。
+   这一点由 :data:`DISCLAIMER` 在页面与 ``/stats`` 接口完整呈现，
+   每条建议的 ``disclaimer`` 字段也原样携带，只是不再拼进通知正文。
 """
 
 from __future__ import annotations
@@ -44,7 +47,8 @@ from typing import Any, Callable, Iterable, Sequence
 from . import dice
 
 # ---------------------------------------------------------------------------
-# 风险声明（单一来源，通知正文与页面都必须引用它）
+# 风险声明（单一来源：页面卡片、/stats 接口、suggest() 返回值的 disclaimer 字段）
+# 注意：DISCLAIMER 不进入通知正文，见 format_notice 的说明。
 # ---------------------------------------------------------------------------
 
 DISCLAIMER = (
@@ -293,7 +297,7 @@ def suggest(
         - ``return_rate``: 该玩法返还率（``skip`` 时为 ``None``）
         - ``expected_net``: 该注的期望净收益（负数）
         - ``stats``: 当期统计快照
-        - ``disclaimer``: 风险声明，**必须原样进入通知正文**
+        - ``disclaimer``: 风险声明原文，供页面与 ``/stats`` 接口使用（不进通知正文）
 
     决策顺序（两者同时满足时只出一注）：
         1. 样本量不足 ``min_sample`` 直接 ``skip``；
@@ -409,16 +413,20 @@ def suggest(
 def format_notice(result: dict[str, Any]) -> str:
     """把建议格式化成通知正文。
 
-    风险声明一定在最后一段，且不被截断——它是这条通知里唯一不会骗人的部分。
+    这里**不再拼接** :data:`DISCLAIMER`。原因：同一条百余字的声明每轮推送一次，
+    会被读成噪音而直接略过，反而削弱它本来要起的提示作用；真正的守门位置是三处
+    必看的地方——插件页面「风险声明」卡片、``/stats`` 接口的 ``disclaimer`` 字段、
+    以及每条建议自带的 ``disclaimer`` 键（页面与上层随时可取原值）。
+
+    通知里仍保留「期望净收益为负」这半句结论，因为它和下注金额出现在同一行，
+    是最不可能被忽略的位置。
     """
     head = "【逮顺捉豹】"
     if result.get("action") == ACTION_SKIP:
-        body = f"{head}本轮不出手：{result.get('reason', '')}"
-    else:
-        body = (
-            f"{head}建议 {result.get('bet_text', '')}"
-            f"（返还率 {float(result.get('return_rate') or 0) * 100:.2f}%，"
-            f"期望净收益 {float(result.get('expected_net') or 0):+.2f} 魔力）\n"
-            f"理由：{result.get('reason', '')}"
-        )
-    return f"{body}\n\n{result.get('disclaimer', DISCLAIMER)}"
+        return f"{head}本轮不出手：{result.get('reason', '')}"
+    return (
+        f"{head}建议 {result.get('bet_text', '')}"
+        f"（返还率 {float(result.get('return_rate') or 0) * 100:.2f}%，"
+        f"期望净收益 {float(result.get('expected_net') or 0):+.2f} 魔力）\n"
+        f"理由：{result.get('reason', '')}"
+    )

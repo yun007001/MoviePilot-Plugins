@@ -224,7 +224,7 @@ class TestStore(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# 策略：建议必须带负期望声明
+# 策略：负期望声明跟着建议走（页面/接口侧），通知正文不再重复整段
 # ---------------------------------------------------------------------------
 
 
@@ -256,7 +256,11 @@ class TestStrategy(unittest.TestCase):
             min_sample=1,
         )
         self.assertEqual(skipped["action"], strategy.ACTION_SKIP)
-        self.assertIn("负期望", strategy.format_notice(skipped))
+        skip_notice = strategy.format_notice(skipped)
+        self.assertIn("不出手", skip_notice)
+        # 需求变更：整段声明不进通知，但建议本身仍原样携带
+        self.assertNotIn("赌徒谬误", skip_notice)
+        self.assertIn("负期望", skipped["disclaimer"])
 
         bet = strategy.suggest(
             history,
@@ -272,7 +276,13 @@ class TestStrategy(unittest.TestCase):
         self.assertLess(bet["expected_net"], 0)
         notice = strategy.format_notice(bet)
         self.assertIn("返还率", notice)
-        self.assertIn("赌徒谬误", notice)
+        self.assertIn("期望净收益", notice)
+        # 通知末尾不再追加免责声明整段，避免被当噪音略过
+        self.assertNotIn("赌徒谬误", notice)
+        self.assertNotIn("负期望提示", notice)
+        self.assertTrue(notice.endswith("理由：" + bet["reason"]))
+        # 页面与 /stats 仍拿得到声明原文
+        self.assertIn("赌徒谬误", bet["disclaimer"])
 
     def test_thresholds_derived_from_geometry(self) -> None:
         self.assertEqual(strategy.expected_miss(dice.SHUNZI), 8)
