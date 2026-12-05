@@ -190,6 +190,46 @@ class TestParsers(unittest.TestCase):
         self.assertIn("dice-panel.js", hint)
         self.assertIn("下注", hint)
 
+    def test_reply_posts_to_action_post_with_id_and_type(self) -> None:
+        """提交目标必须是 ``?action=post``（含 id / type=reply / body）。
+
+        2026-12-05 的真实故障：往 ``?action=reply`` POST，站点只把表单页再吐
+        回来，200 且没有报错，于是「看起来下注成功、帖子里根本没有回复」。
+        """
+        calls: list[dict] = []
+
+        def fake_post(path: str, **kwargs: object) -> str:
+            calls.append({"path": path, **kwargs})
+            return "<div>豹子 958</div>"
+
+        sky = sb_client.SkyClient(
+            base_url="https://hdsky.me",
+            cookie_provider=lambda: "cdb_sid=x",
+            min_interval=0,
+            max_interval=0,
+            sleeper=lambda _s: None,
+        )
+        sky.post = fake_post  # type: ignore[method-assign]
+        sky.reply_bet(86296, "豹子 958", "")
+
+        self.assertEqual(len(calls), 1)
+        call = calls[0]
+        self.assertEqual(call["path"], "forums.php")
+        self.assertEqual(call["params"], {"action": "post"})
+        self.assertEqual(
+            call["data"],
+            {"id": 86296, "type": "reply", "body": "豹子 958"},
+            "字段名照站点表单来：id / type=reply / body，且不带空 formhash",
+        )
+
+    def test_reply_result_requires_echo(self) -> None:
+        """没回显回复正文 = 未确认，不能记成已下注。"""
+        ok, detail = sb_client.reply_result(
+            '<form id="compose" action="?action=post"></form>', "豹子 958"
+        )
+        self.assertFalse(ok)
+        self.assertIn("未确认", detail)
+
     def test_mask_never_leaks(self) -> None:
         secret = "abcdefghijklmnopqrstuvwxyz"
         masked = sb_client.mask(f"Cookie: {secret}; formhash=12345678")
@@ -408,8 +448,9 @@ class _FakeClient:
         # 不带令牌」的最坏情况，需要时由用例显式赋值。
         self.reply_formhash = ""
         self.reply_page_calls: list[int] = []
-        # 回帖响应正文。默认 success；赋成错误页就能验证「被拒不许记账」。
-        self.reply_response = "<xml>ok</xml>"
+        # 回帖响应正文。None＝正常成功（返回页里带本次回复正文）；
+        # 赋成错误页 / 表单页就能验证「被拒或没回显一律不记账」。
+        self.reply_response: str | None = None
         # 分类计数：daily_count 里还混着账户刷新等请求，断言时不好用。
         self.list_pages: list[int] = []
         self.thread_tids: list[int] = []
@@ -460,7 +501,10 @@ class _FakeClient:
     def reply_bet(self, tid: int, message: str, formhash: str, **_kwargs: object) -> str:
         self.daily_count += 1
         self.replies.append((tid, message, formhash))
-        return self.reply_response
+        if self.reply_response is not None:
+            return self.reply_response
+        # 成功的正常样子：提交后跳到帖子页，新楼层就在返回页里
+        return f'<div class="postcontent">{message}</div>'
 
     def mark_notice_read(self, **_kwargs: object) -> str:
         self.daily_count += 1

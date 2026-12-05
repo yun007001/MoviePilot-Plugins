@@ -573,36 +573,40 @@ class SkyClient:
         path: str = "forums.php",
         extra: Mapping[str, Any] | None = None,
     ) -> str:
-        """回复帖子（魔力玩法参与）。HDSky 是 NexusPHP：回复即参与。
+        """回复帖子（魔力玩法参与）。
+
+        **提交目标是** ``forums.php?action=post``，不是 ``?action=reply``。
+        2026-12-05 从实站页面取样确认：帖子页/回复页的回复表单都是
+
+            <form id="compose" name="compose" method="post" action="?action=post"
+                  onsubmit="return postvalid(this);">
+              <input type="hidden" name="id" value="86296" />
+              <input type="hidden" name="type" value="reply" />
+              ...
+
+        ``?action=reply`` 只是**看表单**的页面；往它 POST 只会再拿回一张表单页
+        （HTTP 200、没有任何报错），于是「看起来提交成功、实际上没有回复」。
+        站点这一版 NexusPHP 甚至不渲染 ``formhash``，所以令牌为空也照发。
 
         Args:
-            tid: 帖子 ID（NexusPHP 里叫 ``topicid``）。
-            message: 回复正文，例如 ``"顺子 100"``，这里的 100 是**魔力点数**。
-            formhash: 从详情页提取的表单令牌。
-            forumid: 板块 ID。
-            path: 提交入口，NexusPHP 通常仍走 ``forums.php``。
-            extra: 额外表单字段。若站点实际字段与 ``body`` 不同，用配置注入覆盖。
-
-        Returns:
-            响应正文。
+            tid: 帖子 ID（本站在表单里叫 ``id``）。
+            message: 回复正文，例如 ``"豹子 958"``（1 楼规定：玩法 + 空格 + 金额）。
+            formhash: 表单令牌。站点不渲染时传空串。
+            forumid: 板块 ID（保留参数，本站提交不校验）。
+            path: 提交入口。
+            extra: 额外表单字段。
         """
         token = (formhash or "").strip()
         payload: dict[str, Any] = {
+            "id": int(tid),
+            "type": "reply",
             "body": message,
-            "subject": "",
         }
-        # 空令牌照样发：先让站点自己回一句「为什么不行」，比在本地静默跳过
-        # 有用得多——「页面里没有令牌」和「站点其实不校验令牌」是两种站点，
-        # 只有真发一次才分得清。
         if token:
             payload["formhash"] = token
         if extra:
             payload.update(extra)
-        params: dict[str, Any] = {
-            "action": "reply",
-            "forumid": int(forumid),
-            "topicid": int(tid),
-        }
+        params: dict[str, Any] = {"action": "post"}
         if token:
             params["formhash"] = token
         return self.post(
@@ -730,9 +734,13 @@ REPLY_REJECT_MARKERS: tuple[str, ...] = (
 def reply_result(text: str, message: str = "") -> tuple[bool, str]:
     """判一次回帖到底成没成，返回 ``(是否成功, 给日志的一句话)``。
 
-    为什么要判：``urllib`` 拿到 200 不代表下注成功——令牌过期、帖子被锁、
-    两次发表间隔太短，站点都回 200 + 一张红字错误页。不判就会把失败
-    **记成已下注**，账面盈亏从此和站点真实流水对不上。
+    为什么要判：``urllib`` 拿到 200 不代表下注成功。2026-12-05 就吃过一次——
+    往 ``?action=reply`` 提交，站点把**表单页**原样吐回来，没有半个错字，
+    插件于是记成「已下注」，可帖子里根本没多出一条回复。
+
+    所以判定标准是**正向确认**：回复正文必须出现在返回页里（NexusPHP 成功
+    提交后会跳到帖子页，新楼层就在其中）。没有回显就一律算「未确认」，
+    不计入已下注，但把响应片段写进日志便于下一步定位。
     """
     if not text:
         return False, "站点返回空响应"
@@ -741,9 +749,13 @@ def reply_result(text: str, message: str = "") -> tuple[bool, str]:
             pos = text.find(marker)
             snippet = re.sub(r"\s+", " ", text[max(0, pos - 80): pos + 120])
             return False, f"站点拒绝（命中「{marker}」）：…{snippet}…"
-    if message and message.strip() and message.strip() in text:
+    body = (message or "").strip()
+    if body and body in text:
         return True, "返回页里已出现本次回复正文"
-    return True, "站点未返回错误页"
+    # 没回显正文：可能是被静默吞掉（提交目标/字段不对），也可能是页面做了转义。
+    # 两种都不许记账，只留证据。
+    snippet = re.sub(r"\s+", " ", text[:220])
+    return False, f"未确认：返回页里找不到本次回复正文，响应开头…{snippet}…"
 
 
 # -- 页面探针 ---------------------------------------------------------------
