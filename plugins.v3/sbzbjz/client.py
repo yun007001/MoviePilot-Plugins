@@ -773,6 +773,24 @@ def page_probe_hint(html: str, *, keyword: str = "下注", limit: int = 220) -> 
             counts.append(f"「{word}」×{hit}")
     if counts:
         parts.append(" ".join(counts))
+    # 表单字段名：判断「这一页能不能直接提交」，以及令牌字段到底叫什么
+    inputs = re.findall(r"<input[^>]{0,200}?>", html, re.I)
+    if inputs:
+        names = []
+        for tag in inputs[:8]:
+            match = re.search(r"name\s*=\s*[\"']?([\w\-.\[\]]+)", tag, re.I)
+            names.append(match.group(1) if match else "?")
+        parts.append("input名 " + "/".join(names))
+    if re.search(r"<textarea", html, re.I):
+        parts.append("有 textarea")
+    for word in ("form_hash", "csrf", "token", "hash"):
+        hit = len(re.findall(word, html, re.I))
+        if word == "hash":
+            hit -= len(re.findall("formhash", html, re.I)) + len(
+                re.findall("form_hash", html, re.I)
+            )
+        if hit > 0:
+            parts.append(f"{word}×{hit}")
     pos = html.find(keyword)
     if pos >= 0:
         snippet = re.sub(r"\s+", " ", html[max(0, pos - limit // 2): pos + limit])

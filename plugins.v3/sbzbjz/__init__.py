@@ -55,7 +55,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.17"
+__version__ = "0.2.18"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -544,9 +544,9 @@ class Sbzbjz(_PluginBase):
         self._last_error = ""
         # 线程内临时缓存的 formhash：只存内存，stop_service 时清空
         self._formhash_cache: Dict[int, str] = {}
-        # 页面探针只打一次：把站点页面上「下注表单长什么样」记进日志，
-        # 便于下次换站点模板时不必再瞎猜（零额外请求，复用已抓到的列表页）。
-        self._page_probe_done = False
+        # 页面探针：同一类页面每个进程只打一次。把「抓回来的页面到底有什么
+        # 表单/输入框/令牌字段」写进日志，站点改模板时不必再从零猜（零额外请求）。
+        self._probed: set[str] = set()
         # 样本补齐时缓存的待解析 tid 队列：翻页发现一次，跨轮次慢慢啃，
         # 避免每轮都重翻 20 页列表被限速拖到“一辈子凑不齐 250 条”。
         self._tids_backlog: List[int] = []
@@ -631,7 +631,7 @@ class Sbzbjz(_PluginBase):
             self._tids_backlog = []
         try:
             self._formhash_cache.clear()
-            self._page_probe_done = False
+            self._probed.clear()
         except Exception:
             pass
 
@@ -1862,6 +1862,21 @@ class Sbzbjz(_PluginBase):
             return False, "读不到站点 Cookie"
         return True, ""
 
+    def _log_page_probe(self, label: str, html: str, keyword: str = "下注") -> None:
+        """把一次页面结构诊断写进日志；同类页面每个进程只写一次。
+
+        为什么要这个：站点（含用户自己装的脚本）把回复区做成了纯 JS 面板，
+        「帖子页里没有 formhash」这件事光靠猜会来回错好几轮。把**抓回来的原文**
+        有哪些表单、input 名、textarea、令牌字段、脚本一次打全，一轮就能定位。
+        """
+        if label in self._probed:
+            return
+        self._probed.add(label)
+        try:
+            self._log("info", f"[站点探针] {label}｜" + page_probe_hint(html, keyword=keyword))
+        except Exception:
+            pass
+
     def _ensure_formhash(self, tid: int, client=None) -> str:
         """拿到本次回帖可用的 ``formhash``；实在拿不到返回空串。
 
@@ -1913,6 +1928,9 @@ class Sbzbjz(_PluginBase):
                 if label != "回复页":
                     self._log("info", f"帖子 {key} 的 formhash 取自 {label}")
                 return found
+            if label in ("回复页", "帖子页"):
+                # 这两页是下注必经之路，取不到令牌时把它们的结构打进日志
+                self._log_page_probe(f"{label} {key}", page, keyword="快速回复")
             hints.append(f"{label} " + formhash_hint(page))
 
         # 这条日志要能一眼区分「页面里压根没这个词」和「有但认不出来」，
@@ -1997,15 +2015,7 @@ class Sbzbjz(_PluginBase):
                 except Exception as exc:
                     self._log("warning", f"板块 {forumid} 第 {page} 页抓取失败：{exc}")
                     break
-                if not self._page_probe_done:
-                    # 每个进程只打一次，且**复用这一页**、不额外请求：
-                    # 把「列表页到底有没有表单/令牌/下注按钮」写进日志一次，
-                    # 下次站点改模板时不必再从零猜起。
-                    self._page_probe_done = True
-                    self._log(
-                        "info",
-                        f"[站点探针] 板块 {forumid} 列表页｜" + page_probe_hint(raw),
-                    )
+                self._log_page_probe(f"板块 {forumid} 列表页", raw)
                 try:
                     # 只认标题含「本轮开奖」的骰子帖，过滤掉置顶公告/失物认领/
                     # 喜报分享等非骰子帖和 ?topicid=X&page=N 分页链接，
