@@ -56,7 +56,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.25"
+__version__ = "0.2.26"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -1642,6 +1642,13 @@ class Sbzbjz(_PluginBase):
                 "auth": "apikey",
                 "summary": "触发一轮采集与建议（不会绕过风控开关）",
             },
+            {
+                "path": "/resume",
+                "endpoint": self.api_resume,
+                "methods": ["POST"],
+                "auth": "apikey",
+                "summary": "解除当日停止并触发一轮（清掉「连续失败」停盘态）",
+            },
         ]
 
     def api_status(self) -> Dict[str, Any]:
@@ -1695,6 +1702,28 @@ class Sbzbjz(_PluginBase):
             target=self._run_round, kwargs={"trigger": "api"}, daemon=True
         ).start()
         return {"success": True, "message": "已触发一轮，结果请查 /status", "data": {}}
+
+    def api_resume(self) -> Dict[str, Any]:
+        """解除「当日已停止」并立刻触发一轮，用于修复停盘后当天恢复。"""
+        if self._store is None:
+            return {"success": False, "message": "存储未就绪", "data": {}}
+        self._store.clear_halt()
+        try:
+            self._store.save()
+        except Exception as exc:
+            self._log("warning", f"解除停盘后落盘失败：{exc}")
+        with self._lock:
+            busy = self._running
+        if busy:
+            return {
+                "success": True,
+                "message": "已解除当日停止；上一轮仍在跑，跑完自动接续",
+                "data": {},
+            }
+        threading.Thread(
+            target=self._run_round, kwargs={"trigger": "resume"}, daemon=True
+        ).start()
+        return {"success": True, "message": "已解除当日停止并触发一轮", "data": {}}
 
     def _cron_tick(self) -> Dict[str, Any]:
         """定时回调：先过窗口闸门，不在开奖窗口就零请求直接返回。

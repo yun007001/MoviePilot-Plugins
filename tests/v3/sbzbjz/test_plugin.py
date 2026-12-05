@@ -469,6 +469,21 @@ class TestStore(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("测试停牌", reason)
 
+    def test_clear_halt_resumes_and_resets_failures(self) -> None:
+        # 停盘是持久化的，且只在次日 roll_day 自动恢复；clear_halt 提供当天恢复入口
+        self.store.record_error("旧结算 bug 反复触发失败")
+        self.store.record_error("又失败")
+        self.store.halt_day("连续失败 2 次，已停止当日任务")
+        ok, _reason = self.store.check_risk()
+        self.assertFalse(ok)
+
+        self.store.clear_halt()
+        ok, reason = self.store.check_risk()
+        self.assertTrue(ok, reason)
+        self.assertEqual(self.store.summary()["consecutive_failures"], 0)
+        self.assertFalse(self.store.day_snapshot()["halted"])
+        self.assertEqual(self.store.day_snapshot()["halt_reason"], "")
+
     def test_failures_and_roll_day(self) -> None:
         self.store.record_error("失败一次")
         self.assertEqual(self.store.summary()["consecutive_failures"], 1)
@@ -768,7 +783,7 @@ class TestPlugin(unittest.TestCase):
         self.assertGreater(len(elements), 3)
         self.assertTrue(all(x["component"] == "VCard" for x in elements))
         paths = [item["path"] for item in self.plugin.get_api()]
-        self.assertEqual(paths, ["/status", "/history", "/stats", "/run"])
+        self.assertEqual(paths, ["/status", "/history", "/stats", "/run", "/resume"])
         for item in self.plugin.get_api():
             self.assertIn(item["auth"], ("bear", "apikey"))
             self.assertNotEqual(item["auth"], "none")

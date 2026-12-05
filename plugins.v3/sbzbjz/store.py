@@ -399,6 +399,19 @@ class Store:
             self._state["day"]["halted"] = True
             self._state["day"]["halt_reason"] = reason[:200]
 
+    def clear_halt(self) -> None:
+        """手动解除当日停止，并清零连续失败计数。
+
+        停止标志是持久化的，且 ``halt_day`` 只在次日 ``roll_day`` 才自动恢复；
+        修复了触发停盘的根因（旧版结算 bug）后，用户需要一个当天就能
+        恢复的入口，否则要干等到跨日。这里一并把 ``consecutive_failures``
+        归零，避免解除后立刻又被旧计数顶回停止态。
+        """
+        with self._lock:
+            self._state["day"]["halted"] = False
+            self._state["day"]["halt_reason"] = ""
+            self._state["consecutive_failures"] = 0
+
     def day_snapshot(self) -> dict[str, Any]:
         with self._lock:
             return dict(self._state["day"])
