@@ -418,8 +418,12 @@ class Store:
         设计动机：旧版把「连续失败」写进 ``day.halted``，且只在次日
         ``roll_day`` 才清；一旦触发，新版装好后也一直被「当日已停止」拦着，
         结算永远跑不起来。而「连续失败」大多是瞬时网络/解析抖动，不是
-        需要人工介入的硬故障。这里约定：只要失败计数已经归零（``clear_halt``
-        或 ``reset_failures`` 都归零），就视为本轮起不再失败，自动解停。
+        需要人工介入的硬故障，应当能自动恢复。
+
+        关键：停盘时 ``consecutive_failures`` 就是触发上限的残留值（如 5），
+        停盘后每一轮都被 ``check_risk`` 在开头拦截、走不到 ``reset_failures``，
+        所以它**永远不会自己归零**。因此这里不能要求「已归零才解除」（旧写法
+        正是因此永远解不了，改了数版都无效），而是解除时**主动清零**。
 
         Cookie 失效 / 请求配额耗尽这类**硬故障**不在此列——它们的
         ``halt_reason`` 不含「连续失败」，这里不会动，仍需人工处理。
@@ -431,11 +435,10 @@ class Store:
             reason = str(day.get("halt_reason") or "")
             if "连续失败" not in reason:
                 return False
-            if int(self._state.get("consecutive_failures") or 0) > 0:
-                # 还有新增失败没归零，本轮继续停，等下一轮再判断
-                return False
+            # 软停盘：解除 + 清零失败计数，恢复下注与结算
             day["halted"] = False
             day["halt_reason"] = ""
+            self._state["consecutive_failures"] = 0
             return True
 
     def day_snapshot(self) -> dict[str, Any]:
