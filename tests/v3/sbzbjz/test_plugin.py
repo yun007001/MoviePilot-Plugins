@@ -843,6 +843,32 @@ class TestPlugin(unittest.TestCase):
         self.assertEqual(self.store.day_snapshot()["bets"], 0)
         self.assertIn("回帖被拒", self.store.summary()["last_error"])
 
+    def test_same_thread_is_never_bet_twice(self) -> None:
+        """同一帖（= 同一期）只下一次：第二次轮次必须跳过，不能重复回复。
+
+        2026-12-05 真实日志：18:10:07 往 86302 回了「豹子 841」，18:14:26
+        现抓列表发现 86302 还没开奖（18:15 才开），于是又回了「豹子 939」——
+        同一期押了两注，白烧魔力还可能被站点判灌水。
+        """
+        self.plugin._cookie = "cdb_sid=test123"
+        self.plugin._miss_threshold = {dice.SHUNZI: 0, dice.BAOZI: 0}
+        self.plugin._min_sample = 1
+        self.plugin._min_bet = 500
+        self.plugin._max_bet = 500
+        self.client.pending_tid = 888
+
+        first = self.plugin._run_round("test")
+        self.assertTrue(first["ok"], first["message"])
+        self.assertEqual(len(self.client.replies), 1, "第一次该下注")
+
+        second = self.plugin._run_round("test")
+        self.assertTrue(second["ok"], second["message"])
+        self.assertEqual(
+            len(self.client.replies), 1, "同一帖第二轮绝不能再回复一次"
+        )
+        self.assertEqual(second["bets"], [])
+        self.assertEqual(self.store.day_snapshot()["bets"], 1)
+
     def test_locked_target_rolls_forward_to_next_tid(self) -> None:
         """目标帖已被锁定（= 刚开奖）时，顺延到下一帖再发一次。
 

@@ -56,7 +56,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.21"
+__version__ = "0.2.22"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -2342,6 +2342,12 @@ class Sbzbjz(_PluginBase):
                         # 正在接受下注的新帖。按列表页顺序（最新在前）再确认几条，
                         # 别让「有建议」和「能下注」因为抽样而错开。
                         target = self._find_pending_target(out.get("recent_tids") or [], client)
+                    if target and store.is_settled_or_submitted(int(target)):
+                        # 同一帖只下一次：一帖 = 一期开奖。18:10 已回帖、18:14 又
+                        # 抓列表发现它还没开奖，再发一次就是同一期重复押注，白烧
+                        # 魔力还可能被判灌水。账本里已有这笔就跳过。
+                        self._log("info", f"帖子 {target} 已下过注（等待开奖），本轮不重复回复")
+                        target = 0
                     if not target:
                         self._log(
                             "warning",
@@ -2366,6 +2372,8 @@ class Sbzbjz(_PluginBase):
                             sent = False
                             last_verdict = ""
                             for idx, tid_try in enumerate(candidates):
+                                if idx and store.is_settled_or_submitted(tid_try):
+                                    continue
                                 formhash = (
                                     self._formhash_cache.get(tid_try)
                                     or self._formhash_cache.get(0)
