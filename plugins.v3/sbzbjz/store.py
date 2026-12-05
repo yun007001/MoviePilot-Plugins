@@ -328,8 +328,18 @@ class Store:
         with self._lock:
             self._state["consecutive_failures"] = 0
 
-    def record_bet(self, tid: int, play: str, amount: int) -> None:
-        """记一笔已提交的下注。**必须在提交成功后调用**，不能在提交前。"""
+    def record_bet(self, tid: int, play: str, amount: int, bet_text: str = "") -> None:
+        """记一笔已提交的下注。**必须在提交成功后调用**，不能在提交前。
+
+        Args:
+            tid: 帖子 id。
+            play: 玩法（``豹子`` / ``顺子`` / ``大`` / ``小``）。
+            amount: 投入魔力。
+            bet_text: 实际发出去的回复原文（如 ``豹子 602``）。结算要靠它在
+                帖子页里定位**我们那一楼**，所以必须原样存下来——按
+                ``play + amount`` 重建的字符串一旦和用户输入的大小写/空格不一致，
+                就会永远定位不到楼层，账面盈亏永远是 0。
+        """
         with self._lock:
             day = self._state["day"]
             day["bets"] += 1
@@ -339,7 +349,12 @@ class Store:
             totals["staked"] += int(amount)
             self._append_ledger({"kind": "bet", "tid": int(tid), "play": play, "amount": int(amount)})
             self.upsert_thread(
-                tid, status=ST_SUBMITTED, play=play, bet=int(amount), bet_at=_now_iso()
+                tid,
+                status=ST_SUBMITTED,
+                play=play,
+                bet=int(amount),
+                bet_text=str(bet_text or ""),
+                bet_at=_now_iso(),
             )
 
     def record_settle(self, tid: int, result: str, amount: int) -> None:
@@ -488,6 +503,10 @@ class Store:
         数据来自 append-only 的 ``ledger``：``bet`` 计下注笔数与投入，
         ``settle`` 计已结算盈亏与输赢笔数。跨周期统计只信流水，
         不受 ``threads`` 裁剪影响。
+
+        另返回 ``pending``：该周期内**已下注但还没结算**的笔数。它必须
+        显式暴露出来——否则「12 笔、盈亏 +0、赢 0 输 0」看起来像是数据在糊弄人，
+        实际是这 12 笔都还没开奖结算。
         """
         moment = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
         day0 = moment.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -498,9 +517,11 @@ class Store:
             "year": day0.replace(month=1, day=1),
         }
         buckets: dict[str, dict[str, int]] = {
-            key: {"bets": 0, "staked": 0, "wins": 0, "losses": 0, "profit": 0}
+            key: {"bets": 0, "staked": 0, "wins": 0, "losses": 0, "profit": 0, "pending": 0}
             for key in starts
         }
+        # 待结算要按 tid 配对算：同一个 tid 既有 bet 又有 settle = 已结算。
+        pending_tids: dict[str, set[int]] = {key: set() for key in starts}
         with self._lock:
             ledger = list(self._state.get("ledger") or [])
         for entry in ledger:
@@ -509,6 +530,7 @@ class Store:
                 continue
             kind = entry.get("kind")
             amount = int(entry.get("amount") or 0)
+            tid = int(entry.get("tid") or 0)
             for key, start in starts.items():
                 if ts < start:
                     continue
@@ -516,12 +538,18 @@ class Store:
                 if kind == "bet":
                     bucket["bets"] += 1
                     bucket["staked"] += amount
+                    if tid > 0:
+                        pending_tids[key].add(tid)
                 elif kind == "settle":
                     bucket["profit"] += amount
                     if entry.get("result") == "win":
                         bucket["wins"] += 1
                     else:
                         bucket["losses"] += 1
+                    if tid > 0:
+                        pending_tids[key].discard(tid)
+        for key in starts:
+            buckets[key]["pending"] = len(pending_tids[key])
         return buckets
 
 

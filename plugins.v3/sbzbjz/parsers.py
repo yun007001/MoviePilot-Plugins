@@ -80,10 +80,25 @@ DICE_RESULT_SHAPE_PATTERN = (
     r"【[^】]{0,8}[1-6]\s*[,，]\s*[1-6]\s*[,，]\s*[1-6][^】]{0,8}】"
 )
 
-#: 机器人结算原文（已取样）：
-#: ``[评分] 2026-12-05 06:30:41 - aoqilajiao -100 评分理由:颁奖 评分总和: -100``
-#: 必须锚定「评分总和」，否则时间戳里的 ``-05`` 会被误读成输 5 点魔力。
-DEFAULT_SETTLE_PATTERN = r"评分总和\s*[:：]\s*([+\-])\s*(\d{1,7})"
+#: 机器人结算原文（2026-12-05 实站取样，两种形状都出现过）：
+#:
+#:   ``【评分】 2026-12-05 18:26:45 - aoqilajiao -5000 评分理由:兑奖``
+#:   ``【评分】 2026-12-05 06:30:41 - aoqilajiao -100 评分理由:颁奖 评分总和: -100``
+#:
+#: 早期版本只写 ``评分总和`` 一种，结果是**永远匹配不上**——本站「兑奖」这一路
+#: 根本不输出「评分总和」，于是每一笔下注都卡在待结算，面板盈亏恒为 0。
+#:
+#: 现在两条锚点都认：
+#: 1. 金额紧跟「评分理由」之前（``-5000 评分理由:兑奖``）——兑奖用这个；
+#: 2. 金额跟在「评分总和」之后（``评分总和: -100``）——颁奖那一版用这个。
+#:
+#: 每个候选都保持 **(符号)(数字)** 的相邻分组对，:func:`extract_settle` 按对扫描，
+#: 因此用户自定义的单 pattern 也照旧可用。绝不能拿时间戳里的 ``-05``（12-05）当金额，
+#: 所以两条锚点都必须**紧贴**「评分理由」/「评分总和」，不做宽松匹配。
+DEFAULT_SETTLE_PATTERN = (
+    r"(?:([+\-])\s*(\d{1,7})\s*评分理由"
+    r"|评分总和\s*[:：]\s*([+\-])\s*(\d{1,7}))"
+)
 
 #: Unicode 骰子字符 → 点数
 DICE_CHARS = {
@@ -425,12 +440,20 @@ def extract_settle(
     match = compiled.search(text)
     if not match:
         raise ParseError("settle", pattern, text)
-    try:
-        sign = match.group(1)
-        amount = abs(int(match.group(2)))
-    except (IndexError, ValueError) as exc:
-        raise ParseError("settle", pattern, text, f"分组取值失败: {exc}") from exc
-    return ("win" if sign == "+" else "lose"), amount
+    # 默认正则里写了两条备选锚点（评分理由 / 评分总和），命中哪条取决于站点
+    # 用哪个理由结算，所以不能假定固定是 group(1)/group(2)，要按相邻分组对扫描：
+    # (符号, 数字) 成对出现，第一对合法的就是答案。
+    groups = match.groups()
+    for i in range(0, len(groups) - 1, 2):
+        sign, digits = groups[i], groups[i + 1]
+        if sign not in ("+", "-") or not digits:
+            continue
+        try:
+            amount = abs(int(digits))
+        except (TypeError, ValueError) as exc:
+            raise ParseError("settle", pattern, text, f"金额取值失败: {exc}") from exc
+        return ("win" if sign == "+" else "lose"), amount
+    raise ParseError("settle", pattern, text, "匹配到结算行但取不出带符号金额")
 
 
 def try_extract_settle(
@@ -446,6 +469,99 @@ def try_extract_settle(
         return extract_settle(raw, pattern)
     except ParseError:
         return None
+
+
+#: 楼层锚点。NexusPHP 每一楼都有 ``#pid1081842`` 这种回链，用它切楼层最省事：
+#: 比去猜 ``<table class="...">`` 的嵌套可靠得多（各站主题改得五花八门）。
+_PID_ANCHOR_RE = re.compile(r"#pid(\d{6,})")
+
+
+def split_floor_blocks(html: str) -> list[str]:
+    """把帖子页 HTML 按楼层切开，每块 = 一楼。
+
+    为什么要切：同一个帖子里**别人也会被评分**。2026-12-05 实站帖子 86303
+    里 merry59814 押「大 5000」被扣 5000，如果直接在全页抓第一个「评分」，
+    就会把别人的输赢记到我们账上——账面看着有盈亏，可实际一分钱都没动。
+
+    Args:
+        html: 帖子页原始 HTML。
+
+    Returns:
+        楼层块列表（按页面顺序）。找不到 pid 锚点时退回 ``[html]`` 整页一块，
+        保证调用方永远拿到可用输入。
+    """
+    if not html:
+        return []
+    marks = [m.start() for m in _PID_ANCHOR_RE.finditer(html)]
+    if not marks:
+        return [html]
+    blocks: list[str] = []
+    for idx, start in enumerate(marks):
+        end = marks[idx + 1] if idx + 1 < len(marks) else len(html)
+        blocks.append(html[start:end])
+    return blocks
+
+
+def extract_settle_for_bet(
+    raw: str,
+    message: str = "",
+    pattern: str = DEFAULT_SETTLE_PATTERN,
+    username: str = "",
+) -> tuple[str, int] | None:
+    """只从**我们自己那一楼**里取结算，取不到返回 None。
+
+    定位方式：楼层正文里必须出现本次下注正文（``豹子 602``）；给了 ``username``
+    时还要求该楼出现这个用户名，双重确认，避免引用/转述造成的误判。
+
+    Args:
+        raw: 帖子页 HTML。
+        message: 本次下注原文，例如 ``豹子 602``。
+        pattern: 结算正则。
+        username: 当前账户名，用于二次确认楼层归属。
+
+    Returns:
+        ``("win", 780)`` / ``("lose", 500)``，尚未结算或没找到自己那一楼时为 None。
+    """
+    body = (message or "").strip()
+    if not raw:
+        return None
+    if not body:
+        # 没有下注正文就无法定位楼层，宁可不结算也不猜。
+        return None
+    for block in split_floor_blocks(raw):
+        text = strip_tags(block)
+        if body not in text:
+            continue
+        if username and username not in text:
+            continue
+        got = try_extract_settle(block, pattern)
+        if got is not None:
+            return got
+    return None
+
+
+def settle_probe_hint(raw: str, message: str = "") -> str:
+    """结算一直不生效时打一行现场证据，避免下一轮继续靠猜。
+
+    Returns:
+        一行中文摘要：楼层数、含本次正文的楼层数、【评分】出现次数、
+        第一条评分原文、以及命中自己那一楼的结果。
+    """
+    blocks = split_floor_blocks(raw)
+    body = (message or "").strip()
+    mine = [b for b in blocks if body and body in strip_tags(b)]
+    text = strip_tags(raw)
+    marks = text.count("评分")
+    sample = ""
+    pos = text.find("评分理由")
+    if pos >= 0:
+        sample = re.sub(r"\s+", " ", text[max(0, pos - 60): pos + 30])
+    hit = extract_settle_for_bet(raw, body)
+    return (
+        f"楼层 {len(blocks)} 个｜含正文「{body}」的楼层 {len(mine)} 个｜"
+        f"「评分」出现 {marks} 次｜首个评分片段…{sample or '无'}…｜"
+        f"命中自己楼层：{hit if hit else '无'}"
+    )
 
 
 # ---------------------------------------------------------------------------

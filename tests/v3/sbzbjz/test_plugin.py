@@ -341,6 +341,58 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(empty["username"], "")
         self.assertIsNone(empty["magic"])
 
+    def test_real_site_settle_wording(self) -> None:
+        """回归：实站结算原文没有「评分总和」，是「-5000 评分理由:兑奖」。
+
+        2026-12-05 的面板就是这个病：12 笔下注、盈亏恒 +0、赢 0 输 0。
+        原因是正则只认「评分总和」，而本站「兑奖」这一路根本不输出这四个字，
+        于是每一笔都卡在待结算，永远结算不了。
+        """
+        lose = (
+            '<div><a href="x#pid1081842">#pid1081842</a>'
+            '<a href="userdetails.php?id=105499">merry59814</a>'
+            '<div class="postcontent">大 5000</div>'
+            "<div>【评分】<br />2026-12-05 18:26:45 - aoqilajiao -5000 评分理由:兑奖</div></div>"
+        )
+        self.assertEqual(parsers.extract_settle(lose), ("lose", 5000))
+        # 颁奖那一版仍带「评分总和」，也要继续认
+        win = "<div>【评分】 2026-12-05 06:30:41 - aoqilajiao +780 评分理由:颁奖 评分总和: +780</div>"
+        self.assertEqual(parsers.extract_settle(win), ("win", 780))
+        # 时间戳里的 -05 绝不能被当成金额
+        self.assertEqual(parsers.extract_settle(lose)[1], 5000)
+
+    def test_settle_only_counts_my_own_floor(self) -> None:
+        """同帖别人的评分绝不能算到我们账上。
+
+        86303 里 merry59814 押「大 5000」被扣 5000；如果全页抓第一个评分，
+        我们那笔还没结算的下注会被误判成「输了 5000」。
+        """
+        other_scored = (
+            '<div><a href="x#pid1081000">#pid1081000</a>'
+            '<a href="userdetails.php?id=111">someoneelse</a>'
+            '<div class="postcontent">大 900</div>'
+            "<div>【评分】 2026-12-05 18:20:00 - aoqilajiao -900 评分理由:兑奖</div></div>"
+            '<div><a href="x#pid1082000">#pid1082000</a>'
+            '<a href="userdetails.php?id=999">sbz</a>'
+            '<div class="postcontent">豹子 602</div></div>'
+        )
+        self.assertIsNone(
+            parsers.extract_settle_for_bet(other_scored, "豹子 602", username="sbz"),
+            "我们那一楼还没有评分 → 必须返回 None，不能拿别人的 -900 顶替",
+        )
+        # 我们自己那楼真出评分了才算
+        mine_scored = other_scored.replace(
+            '<div class="postcontent">豹子 602</div>',
+            '<div class="postcontent">豹子 602</div>'
+            "<div>【评分】 2026-12-05 18:32:00 - aoqilajiao -602 评分理由:兑奖</div>",
+        )
+        self.assertEqual(
+            parsers.extract_settle_for_bet(mine_scored, "豹子 602", username="sbz"),
+            ("lose", 602),
+        )
+        # 正文为空时宁可不算，也不猜
+        self.assertIsNone(parsers.extract_settle_for_bet(mine_scored, "", username="sbz"))
+
 
 # ---------------------------------------------------------------------------
 # 存储：状态机、幂等、风控
@@ -414,6 +466,23 @@ class TestStore(unittest.TestCase):
         prof = self.store.profile()
         self.assertEqual(prof["username"], "sbz")
         self.assertAlmostEqual(prof["magic"], 3877828.4)
+
+    def test_period_stats_counts_pending(self) -> None:
+        """未结算的下注必须单独计入 pending。
+
+        面板曾出现「12 笔 / 盈亏 +0 / 赢 0 输 0」，看着像随便糊了个 0；
+        真相是 12 笔全卡在待结算（结算正则没匹配上）。pending 暴露出来，
+        用户才能一眼看出「不是没算，是还没开奖」。
+        """
+        self.store.record_bet(1001, "豹子", 500, bet_text="豹子 500")
+        self.store.record_bet(1002, "顺子", 500, bet_text="顺子 500")
+        self.store.record_settle(1001, "win", 780)
+        stats = self.store.period_stats()
+        self.assertEqual(stats["today"]["bets"], 2)
+        self.assertEqual(stats["today"]["wins"], 1)
+        self.assertEqual(stats["today"]["pending"], 1, "1002 还没结算")
+        self.store.record_settle(1002, "lose", 500)
+        self.assertEqual(self.store.period_stats()["today"]["pending"], 0)
 
 
 # ---------------------------------------------------------------------------
@@ -1383,12 +1452,22 @@ class TestNotifyPolicy(unittest.TestCase):
         self.assertIn("建议", self.pushed[0]["text"])
 
     def test_win_pushes_but_lose_is_silent(self) -> None:
-        self.store.record_bet(900, dice.BAOZI, 500)
-        self.store.record_bet(901, dice.SHUNZI, 500)
+        self.store.record_bet(900, dice.BAOZI, 500, bet_text="豹子 500")
+        self.store.record_bet(901, dice.SHUNZI, 500, bet_text="顺子 500")
 
         def fake_fetch(tid: int, page: int = 1, **_kwargs: object) -> str:
             self.client.daily_count += 1
-            return "评分总和: +780" if tid == 900 else "评分总和: -500"
+            score = "+780" if tid == 900 else "-500"
+            play = "豹子" if tid == 900 else "顺子"
+            # 真实楼层形状：pid 锚点 + 下注正文 + 【评分】行。
+            # 结算只认「含下注正文的那一楼」，所以假页面也必须长这样。
+            return (
+                f'<div><a href="x#pid{1081000 + tid}">#pid{1081000 + tid}</a>'
+                f'<a href="userdetails.php?id=9">tester</a>'
+                f'<div class="postcontent">{play} 500</div>'
+                "<div>【评分】<br />2026-12-05 18:30:00 - aoqilajiao "
+                f"{score} 评分理由:兑奖</div></div>"
+            )
 
         self.client.fetch_thread = fake_fetch  # type: ignore[method-assign]
         settled = self.plugin._settle_pending(store=self.store, client=self.client)

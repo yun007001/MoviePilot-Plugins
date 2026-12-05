@@ -56,7 +56,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.22"
+__version__ = "0.2.23"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -1412,15 +1412,27 @@ class Sbzbjz(_PluginBase):
             profit = int(block.get("profit") or 0)
             wins = int(block.get("wins") or 0)
             losses = int(block.get("losses") or 0)
+            pending = int(block.get("pending") or 0)
             sign = "+" if profit >= 0 else ""
+            # 「12 笔 / 盈亏 +0 / 赢 0 输 0」如果不说清还剩几笔没开奖，
+            # 看起来就像凭空糊了一个 0 上去。待结算必须写出来。
+            pending_html = (
+                f'<span style="font-size:11px;opacity:.65;margin-left:6px">'
+                f"其中 {pending} 笔待开奖</span>"
+                if pending > 0
+                else ""
+            )
+            tally = f"赢 {wins} · 输 {losses}"
+            if pending > 0:
+                tally += f" · 待开奖 {pending}"
             return (
                 f'<div style="{card_style}">'
                 f'<div style="{label_style}">{esc(label)}</div>'
                 f'<div style="{value_style}">{bets}'
                 f'<span style="font-size:12px;font-weight:400;opacity:.7"> 笔</span></div>'
                 f'<div style="font-size:13px;margin-top:6px;color:{money_color(profit)}">'
-                f'盈亏 {sign}{profit} 魔力</div>'
-                f'<div style="font-size:11px;opacity:.6;margin-top:2px">赢 {wins} · 输 {losses}</div>'
+                f'盈亏 {sign}{profit} 魔力{pending_html}</div>'
+                f'<div style="font-size:11px;opacity:.6;margin-top:2px">{tally}</div>'
                 f'</div>'
             )
 
@@ -2091,11 +2103,19 @@ class Sbzbjz(_PluginBase):
         client = client if client is not None else self._client
         if store is None or client is None:
             return
+        username = str((store.profile() or {}).get("username") or "")
         settled = 0
         for item in store.pending_settle():
             tid = int(item.get("tid") or 0)
             if tid <= 0:
                 continue
+            # 只认**自己那一楼**的评分：同帖别人的评分（本插件经常和别人一起押）
+            # 绝不能算到我们账上。定位靠下注正文，用户名做二次确认。
+            bet_text = str(item.get("bet_text") or "").strip()
+            if not bet_text:
+                play = str(item.get("play") or "").strip()
+                amount = int(item.get("bet") or 0)
+                bet_text = f"{play} {amount}".strip() if play else ""
             try:
                 raw = client.fetch_thread(tid, forumid=self._forumids[0])
             except (AuthError, QuotaExceeded):
@@ -2104,8 +2124,13 @@ class Sbzbjz(_PluginBase):
                 store.record_error(f"结算轮询失败 tid={tid}: {exc}")
                 self._log("warning", f"帖子 {tid} 结算轮询失败：{exc}")
                 continue
-            result = parsers.try_extract_settle(raw, self._settle_pattern)
+            result = parsers.extract_settle_for_bet(
+                raw, bet_text, self._settle_pattern, username=username
+            )
             if result is None:
+                # 一直结算不了就把现场摊开：楼层数、评分出现几次、命中没有。
+                # 没有这行日志，下一轮还是只能靠猜「到底哪一步没对上」。
+                self._log_settle_probe(tid, raw, bet_text)
                 continue
             # record_settle 内部会同步 day/totals 并把线程置为 ST_SETTLED
             store.record_settle(tid, result[0], result[1])
@@ -2115,6 +2140,20 @@ class Sbzbjz(_PluginBase):
             if result[0] == "win":
                 self._notify_win(item, result[1], store=store)
         return settled
+
+    def _log_settle_probe(self, tid: int, raw: str, bet_text: str) -> None:
+        """结算匹配不上时，每个帖子每进程只打一次探针，避免刷屏。"""
+        label = f"结算探针 {tid}"
+        try:
+            if label in self._probed:
+                return
+            self._probed.add(label)
+        except Exception:
+            return
+        try:
+            self._log("info", f"[站点探针] {label}｜" + parsers.settle_probe_hint(raw, bet_text))
+        except Exception:
+            pass
 
     def _scan_thread(self, tid: int, out: Dict[str, Any], store=None, client=None) -> None:
         """详情页解析：formhash、骰子、结算。解析失败只记错误，不猜值。"""
@@ -2137,10 +2176,23 @@ class Sbzbjz(_PluginBase):
             # 0 号键存「本会话用过的任意一个 formhash」，帖子页没有表单时直接复用
             self._formhash_cache[0] = formhash
 
-        settle = parsers.try_extract_settle(raw, self._settle_pattern)
-        if settle is not None and store.thread_status(tid) == ST_SUBMITTED:
-            store.record_settle(tid, settle[0], settle[1])
-            out["settled"] = int(out.get("settled") or 0) + 1
+        # 只有「已下注待结算」的帖子才谈结算，且只认自己那一楼的评分。
+        if store.thread_status(tid) == ST_SUBMITTED:
+            thread = store.get_thread(tid) or {}
+            bet_text = str(thread.get("bet_text") or "").strip()
+            if not bet_text:
+                play = str(thread.get("play") or "").strip()
+                amount = int(thread.get("bet") or 0)
+                bet_text = f"{play} {amount}".strip() if play else ""
+            settle = parsers.extract_settle_for_bet(
+                raw,
+                bet_text,
+                self._settle_pattern,
+                username=str((store.profile() or {}).get("username") or ""),
+            )
+            if settle is not None:
+                store.record_settle(tid, settle[0], settle[1])
+                out["settled"] = int(out.get("settled") or 0) + 1
 
         try:
             roll = parsers.extract_roll(raw, self._dice_pattern)
@@ -2428,6 +2480,7 @@ class Sbzbjz(_PluginBase):
                                     target,
                                     str(result.get("play") or ""),
                                     int(result.get("amount") or 0),
+                                    bet_text=bet_text,
                                 )
                                 out["bets"].append(
                                     {
