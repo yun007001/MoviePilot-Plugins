@@ -52,7 +52,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.10"
+__version__ = "0.2.11"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -521,6 +521,9 @@ class Sbzbjz(_PluginBase):
         self._last_error = ""
         # 线程内临时缓存的 formhash：只存内存，stop_service 时清空
         self._formhash_cache: Dict[int, str] = {}
+        # 样本补齐时缓存的待解析 tid 队列：翻页发现一次，跨轮次慢慢啃，
+        # 避免每轮都重翻 20 页列表被限速拖到“一辈子凑不齐 250 条”。
+        self._tids_backlog: List[int] = []
 
     # ======================================================================
     # 生命周期
@@ -599,6 +602,7 @@ class Sbzbjz(_PluginBase):
             self._bootstrap_thread = None
             self._catchup_pending = False
             self._catchup_thread = None
+            self._tids_backlog = []
         try:
             self._formhash_cache.clear()
         except Exception:
@@ -1402,21 +1406,24 @@ class Sbzbjz(_PluginBase):
             + "</div>"
         )
 
-        # ---- 逐把开奖（骰子点数 + 顺子/豹子标签）----
-        def play_badge(play: str) -> str:
-            if play == dice.SHUNZI:
-                return (
-                    '<span style="display:inline-block;padding:0 6px;border-radius:6px;'
-                    'font-size:11px;background:rgba(33,150,243,.18);color:#2196f3">顺子</span>'
-                )
-            if play == dice.BAOZI:
-                return (
-                    '<span style="display:inline-block;padding:0 6px;border-radius:6px;'
-                    'font-size:11px;background:rgba(156,39,176,.18);color:#9c27b0">豹子</span>'
-                )
+        # ---- 逐把开奖（骰子点数 + 顺子/豹子/大小标签）----
+        _BADGE_COLORS = {
+            "顺子": "#2196f3",
+            "豹子": "#9c27b0",
+            "大": "#e53935",
+            "小": "#43a047",
+        }
+
+        def play_badge(roll) -> str:
+            try:
+                nums = [int(x) for x in roll]
+                label = dice.label_of(nums)
+            except Exception:
+                label = "其他"
+            color = _BADGE_COLORS.get(label, "#808080")
             return (
-                '<span style="display:inline-block;padding:0 6px;border-radius:6px;'
-                'font-size:11px;background:rgba(128,128,128,.18);opacity:.8">其他</span>'
+                f'<span style="display:inline-block;padding:0 6px;border-radius:6px;'
+                f'font-size:11px;background:{color}1a;color:{color}">{label}</span>'
             )
 
         def dice_html(roll) -> str:
@@ -1434,14 +1441,13 @@ class Sbzbjz(_PluginBase):
         rows = []
         for rec in history[:15]:
             roll = rec.get("roll") or []
-            play = rec.get("play") or (dice.classify(roll) if roll else dice.OTHER)
             at = str(rec.get("at") or rec.get("time") or "")
             rows.append(
                 '<div style="display:flex;align-items:center;gap:10px;padding:6px 0;'
                 'border-bottom:1px solid rgba(128,128,128,.15)">'
                 f'<div style="min-width:132px;font-size:12px;opacity:.75">{esc(at)}</div>'
                 f'<div>{dice_html(roll)}</div>'
-                f'<div>{play_badge(str(play))}</div>'
+                f'<div>{play_badge(roll)}</div>'
                 f'<div style="margin-left:auto;font-size:12px;opacity:.6">'
                 f'#{esc(str(rec.get("tid") or ""))}</div>'
                 '</div>'
@@ -1845,7 +1851,7 @@ class Sbzbjz(_PluginBase):
         page_limit = max(1, int(pages if pages is not None else self._max_pages))
         req_limit = int(self._max_requests_per_day)
         for forumid in self._forumids:
-            for page in range(1, page_limit + 1):
+            for page in range(0, page_limit):
                 if self._stop_event.is_set():
                     break
                 if req_limit > 0 and client.daily_count >= req_limit:
@@ -1866,8 +1872,9 @@ class Sbzbjz(_PluginBase):
                         raw, self._thread_pattern, require_text="本轮开奖"
                     )
                 except parsers.ParseError as exc:
-                    self._log("warning", f"板块 {forumid} 第 {page} 页 tid 解析失败：{exc}")
-                    continue
+                    # 这一页一条「本轮开奖」帖都没有 = 已经翻到尽头，别再往下翻。
+                    self._log("info", f"板块 {forumid} 第 {page} 页无骰子帖，停止翻页")
+                    break
                 for tid, _title in refs:
                     if tid not in seen:
                         seen.add(tid)
@@ -1941,7 +1948,9 @@ class Sbzbjz(_PluginBase):
             return
 
         play = dice.classify(roll)
-        if store.add_history(tid, roll, play, at=_fmt_dt(_now())):
+        # 用标题里的真实开奖时间，抽不到才退化为抓取时间——别再拿抓取时间冒充开奖时间
+        draw_at = parsers.extract_draw_time(raw) or _fmt_dt(_now())
+        if store.add_history(tid, roll, play, at=draw_at):
             out["new_records"] = int(out.get("new_records") or 0) + 1
         if store.thread_status(tid) in (None, ST_SEEN):
             store.upsert_thread(tid, status=ST_PARSED, roll=list(roll), play=play)
@@ -2028,7 +2037,14 @@ class Sbzbjz(_PluginBase):
             out["bootstrapping"] = bootstrapping
             out["sample_size"] = have
 
-            tids = self._discover_tids(page_limit, client=client)
+            if bootstrapping:
+                # 首次补齐：把列表翻一遍攒成队列，之后只啃队列，不再每轮重翻列表。
+                if not self._tids_backlog:
+                    self._tids_backlog = self._discover_tids(page_limit, client=client)
+                    self._log("info", f"样本补齐：列表发现 {len(self._tids_backlog)} 条待解析帖子")
+                tids = self._tids_backlog
+            else:
+                tids = self._discover_tids(page_limit, client=client)
             fresh = [tid for tid in tids if store.thread_status(tid) is None]
             # 顺序随机，降低被识别为固定脚本的概率；限速由客户端 Throttle 负责
             random.shuffle(fresh)
@@ -2053,6 +2069,11 @@ class Sbzbjz(_PluginBase):
                 ):
                     self._log("warning", "连续失败达到上限，提前终止本轮扫描")
                     break
+            if bootstrapping:
+                # 只保留仍未解析的 tid；已 parsed/failed 的从队列里剔掉，下轮直接啃剩余。
+                self._tids_backlog = [
+                    t for t in self._tids_backlog if store.thread_status(t) is None
+                ]
             out["sample_size"] = len(store.history())
             if bootstrapping:
                 self._log(

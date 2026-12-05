@@ -789,5 +789,90 @@ class TestStoreNullSafety(unittest.TestCase):
         self.assertTrue(p._last_result.get("ok"), p._last_result)
 
 
+class TestDrawTimeAndLabel(unittest.TestCase):
+    """真实开奖时间要取自标题；结果标签只能是 顺子/豹子/大/小，绝不能是「其他」。"""
+
+    def test_extract_draw_time(self) -> None:
+        self.assertEqual(
+            parsers.extract_draw_time("本轮开奖时间: 2026-12-05 12:55:36 【 小 3,1,1 】"),
+            "2026-12-05 12:55:36",
+        )
+        self.assertIsNone(parsers.extract_draw_time("<html>没有时间</html>"))
+        self.assertIsNone(parsers.extract_draw_time(""))
+
+    def test_label_of_never_other(self) -> None:
+        self.assertEqual(dice.label_of([1, 1, 3]), "小")
+        self.assertEqual(dice.label_of([6, 4, 6]), "大")
+        self.assertEqual(dice.label_of([4, 2, 3]), "顺子")
+        self.assertEqual(dice.label_of([3, 2, 1]), "顺子")
+        self.assertEqual(dice.label_of([6, 6, 6]), "豹子")
+        self.assertEqual(dice.label_of([1, 5, 6]), "大")  # 和=12
+        for roll in dice.enumerate_all():
+            self.assertIn(dice.label_of(roll), ("顺子", "豹子", "大", "小"))
+
+
+class _PagingClient:
+    """page=0 才是第一页；第 3 页起为空。记录实际请求的页码。"""
+
+    def __init__(self) -> None:
+        self.pages: list[int] = []
+        self.daily_count = 0
+
+    def fetch_list(self, forumid: int, page: int = 0, **_k: object) -> str:
+        self.pages.append(page)
+        self.daily_count += 1
+        if page >= 3:
+            return ""
+        tids = [page * 20 + i + 1 for i in range(20)]
+        return "\n".join(
+            f'<a href="?action=viewtopic&forumid=71&topicid={t}">'
+            "本轮开奖时间: 2026-12-05 08:00:00</a>"
+            for t in tids
+        )
+
+    def fetch_thread(self, tid: int, **_k: object) -> str:
+        return "本轮开奖时间: 2026-12-05 08:00:00 【 小 1,1,3 】"
+
+
+class TestPaging(unittest.TestCase):
+    """列表必须从第 0 页（最新）开始翻，翻到空页就停，且样本补齐复用队列不再每轮重翻。"""
+
+    def setUp(self) -> None:
+        self.plugin = sbzbjz.Sbzbjz()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = store.Store(self._tmp.name)
+        self.store.load()
+        self.client = _PagingClient()
+        self.plugin._enabled = True
+        self.plugin._store = self.store
+        self.plugin._client = self.client
+        self.plugin._notify = False
+        self.plugin._only_notify = True
+        self.plugin._max_requests_per_day = 99999
+
+    def tearDown(self) -> None:
+        self.plugin.stop_service()
+        self._tmp.cleanup()
+
+    def test_discover_starts_at_page_zero_and_stops_at_empty(self) -> None:
+        tids = self.plugin._discover_tids(20, client=self.client)
+        self.assertEqual(len(tids), 60, "page0/1/2 各 20 帖 = 60 条")
+        self.assertEqual(self.client.pages, [0, 1, 2, 3], "必须从 page=0 起翻，翻到空页即停")
+        self.assertEqual(tids[0], 1, "最新页（page0）的帖子应排在最前")
+
+    def test_bootstrap_reuses_backlog_without_refetching_list(self) -> None:
+        p = self.plugin
+        p._bootstrap_size = 250
+        p._max_threads_per_round = 25
+        # 三轮各啃 25 条；列表应在首轮翻一遍，之后从队列取，仅队列耗尽时才补翻收尾。
+        for _ in range(4):
+            r = p._run_round("bootstrap")
+            if int(r.get("new_records") or 0) <= 0:
+                break
+        # 若无队列复用，4 轮会翻 4×4=16 页；复用后最多 2 次发现（首轮 + 收尾）= 8 页。
+        self.assertLessEqual(len(self.client.pages), 8, f"实际翻页次数 {self.client.pages}")
+        self.assertEqual(len(self.store.history()), 60, "三页 60 帖应全部解析落盘")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -142,6 +142,20 @@ def total_of(roll: Sequence[int]) -> int:
     return sum(_normalize(roll))
 
 
+def label_of(roll: Sequence[int]) -> str:
+    """返回用于展示的结果标签：顺子 / 豹子 / 大 / 小。
+
+    与站点标题里的 ``【 大/小/顺子/豹子 】`` 一致：先判豹子、顺子，
+    其余按点数和归为 大（>=11）/ 小（<=10）。绝不返回「其他」。
+    """
+    c = classify(roll)
+    if c == BAOZI:
+        return "豹子"
+    if c == SHUNZI:
+        return "顺子"
+    return "大" if size_of(roll) == "big" else "小"
+
+
 # ---------------------------------------------------------------------------
 # 枚举与自检
 # ---------------------------------------------------------------------------

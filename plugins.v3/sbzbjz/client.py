@@ -491,11 +491,15 @@ class SkyClient:
 
     # -- 站点具体入口（路径与字段全部可配，因为真实接口尚未取样）-------------
 
-    def fetch_list(self, forumid: int, page: int = 1, *, path: str = "forums.php") -> str:
-        """抓板块列表页。只用于**发现 tid**，不在这里解析点数。"""
+    def fetch_list(self, forumid: int, page: int = 0, *, path: str = "forums.php") -> str:
+        """抓板块列表页。只用于**发现 tid**，不在这里解析点数。
+
+        NexusPHP 的 ``page=0`` 才是第一页（最新），``page=1`` 是第二页，
+        所以这里允许 page=0，别再 ``max(1, ...)`` 把首页吞掉。
+        """
         return self.get(
             path,
-            params={"action": "viewforum", "forumid": int(forumid), "page": max(1, int(page))},
+            params={"action": "viewforum", "forumid": int(forumid), "page": max(0, int(page))},
         )
 
     def fetch_home(self, *, path: str = "index.php") -> str:
