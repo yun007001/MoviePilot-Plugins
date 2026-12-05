@@ -24,6 +24,8 @@
 
 from __future__ import annotations
 
+import importlib
+import inspect
 import random
 import threading
 import time
@@ -50,7 +52,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.6"
+__version__ = "0.2.7"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -90,18 +92,32 @@ except Exception:  # pragma: no cover
     CronTrigger = None  # type: ignore[assignment]
     _HAS_CRON = False
 
-try:  # 站点 Cookie 读取入口（V3 的 sdk 里通常有）
-    from app.sdk.sites import SiteHelper as _SiteHelper  # type: ignore
+def _import_site_backend(path: str, attr: str) -> Any:
+    """按 (模块路径, 属性名) 取站点后端类，取不到返回 ``None``。
 
-    _HAS_SITE_HELPER = True
-except Exception:  # pragma: no cover
+    宿主的站点辅助模块几经搬迁：v3 在 ``app.sdk.network`` 暴露
+    ``SitesHelper``，v2.5+ 在 ``app.sdk.sites`` 暴露 ``SiteHelper``，
+    更早的在 ``app.sdk.site``；都没有时退到数据库层
+    ``app.db.oper.site.SiteOper``。逐个试，不猜也不硬依赖。
+    """
     try:
-        from app.sdk.site import SiteHelper as _SiteHelper  # type: ignore
+        module = importlib.import_module(path)
+    except Exception:  # pragma: no cover - 取决于宿主版本
+        return None
+    return getattr(module, attr, None)
 
-        _HAS_SITE_HELPER = True
-    except Exception:
-        _SiteHelper = None  # type: ignore[assignment]
-        _HAS_SITE_HELPER = False
+
+#: 站点后端候选类，按优先级排列；实例化失败的后端会被跳过。
+_SITE_BACKENDS: List[Any] = [
+    backend
+    for backend in (
+        _import_site_backend("app.sdk.network", "SitesHelper"),
+        _import_site_backend("app.sdk.sites", "SiteHelper"),
+        _import_site_backend("app.sdk.site", "SiteHelper"),
+        _import_site_backend("app.db.oper.site", "SiteOper"),
+    )
+    if backend is not None
+]
 
 _CN_TZ = timezone(timedelta(hours=8))
 
@@ -248,6 +264,130 @@ def _register_action(func):
         return func
 
 
+# --------------------------------------------------------------------------
+# 宿主站点管理访问层
+#
+# 宿主的站点辅助模块在版本之间搬过至少三次家（见 `_SITE_BACKENDS`），
+# 这里统一收口成两种能力：列出站点、按名字 / 域名取站点。
+#
+# 注意：所有后端都要**先实例化再调方法**。早先的实现把实例方法当类方法调
+# （`_SiteHelper.get_sites()`），少了 self 直接抛 TypeError 又被 except 吞掉，
+# 外部表现就是「站点下拉永远是空的、域名也推不出来」。
+
+
+def _site_sources() -> List[Any]:
+    """按优先级返回可用的站点后端实例；构造失败的后端直接跳过。"""
+    sources: List[Any] = []
+    for backend in _SITE_BACKENDS:
+        try:
+            instance = backend() if isinstance(backend, type) else backend
+        except Exception:  # pragma: no cover - 取决于宿主环境
+            continue
+        if instance is not None:
+            sources.append(instance)
+    return sources
+
+
+def _site_attr(item: Any, *names: str) -> str:
+    """从 dict / ORM 对象 / 带方法对象里取第一个非空值，统一转字符串。"""
+    for name in names:
+        if isinstance(item, dict):
+            value = item.get(name)
+        else:
+            value = getattr(item, name, None)
+        if callable(value):
+            try:
+                value = value()
+            except Exception:
+                value = None
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text:
+            return text
+    return ""
+
+
+def _site_record(item: Any) -> Optional[dict]:
+    """把一个后端的站点对象归一化成 ``{"name","domain","cookie"}``。"""
+    if item is None:
+        return None
+    name = _site_attr(item, "name", "site_name", "id")
+    domain = _site_attr(item, "domain", "url", "base_url", "site_url")
+    if not name and not domain:
+        return None
+    if domain and not domain.startswith("http"):
+        domain = "https://" + domain.lstrip("/")
+    return {
+        "name": name,
+        "domain": domain.rstrip("/"),
+        "cookie": _site_attr(item, "cookie", "get_cookie", "cookies"),
+    }
+
+
+def _list_site_records() -> List[dict]:
+    """遍历所有后端取站点列表，按名字去重；第一个有结果的后端即返回。"""
+    for source in _site_sources():
+        for method_name in ("get_sites", "list"):
+            method = getattr(source, method_name, None)
+            if not callable(method) or inspect.iscoroutinefunction(method):
+                continue
+            try:
+                items = method()
+            except Exception:
+                continue
+            if inspect.isawaitable(items):
+                closer = getattr(items, "close", None)
+                if callable(closer):
+                    closer()
+                continue
+            records: List[dict] = []
+            seen: set[str] = set()
+            for item in items or []:
+                record = _site_record(item)
+                if not record:
+                    continue
+                key = (record["name"] or record["domain"]).lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                records.append(record)
+            if records:
+                return records
+    return []
+
+
+def _find_site_record(name: str = "", domain: str = "") -> Optional[dict]:
+    """按站点名（优先）或域名找一条站点记录，找不到返回 ``None``。"""
+    name_key = (name or "").strip().lower()
+    domain_key = (domain or "").strip().lower().replace("https://", "").replace("http://", "")
+    records = _list_site_records()
+    if name_key:
+        for record in records:
+            if record["name"].lower() == name_key:
+                return record
+    if domain_key:
+        for record in records:
+            record_domain = record["domain"].lower()
+            if domain_key in record_domain or record_domain.replace("https://", "") == domain_key:
+                return record
+    # 有的后端只提供按域名取 indexer 的接口（v3 的 SitesHelper 就是）
+    for source in _site_sources():
+        for method_name, argument in (("get_indexer", domain or name), ("get_site", name)):
+            if not argument:
+                continue
+            method = getattr(source, method_name, None)
+            if not callable(method) or inspect.iscoroutinefunction(method):
+                continue
+            try:
+                record = _site_record(method(argument))
+            except Exception:
+                continue
+            if record:
+                return record
+    return None
+
+
 class Sbzbjz(_PluginBase):
     """逮顺捉豹主类。类名必须与插件 ID 的大小写形式完全一致。"""
 
@@ -260,7 +400,7 @@ class Sbzbjz(_PluginBase):
     plugin_icon = "https://raw.githubusercontent.com/yun007001/MoviePilot-Plugins/main/icons/sbzbjz.png"
     plugin_version = __version__
     plugin_author = "sbzbjz"
-    author_url = "https://github.com/"
+    author_url = "https://github.com/yun007001"
     plugin_config_prefix = "sbzbjz_"
     plugin_order = 60
     auth_level = 1
@@ -545,50 +685,30 @@ class Sbzbjz(_PluginBase):
 
     def _derive_base_url(self, site_name: str) -> str:
         """按站点名从宿主站点管理推导域名（``https://domain``），推不出返回空串。"""
-        name = str(site_name or "").strip()
-        if not name or not _HAS_SITE_HELPER or _SiteHelper is None:
-            return ""
-        site = None
-        try:
-            getter = getattr(_SiteHelper, "get_site", None)
-            if callable(getter):
-                site = getter(name)
-        except Exception:
-            site = None
-        if site is None:
-            return ""
-        for attr_name in ("domain", "url", "base_url"):
-            try:
-                value = getattr(site, attr_name, None)
-            except Exception:
-                continue
-            text = str(value or "").strip()
-            if text:
-                if not text.startswith("http"):
-                    text = "https://" + text.lstrip("/")
-                return text.rstrip("/")
-        return ""
+        record = _find_site_record(str(site_name or ""))
+        return record["domain"] if record else ""
 
     def _site_options(self) -> List[dict]:
         """给配置页的「站点选择」下拉提供选项（来自宿主站点管理）。"""
         options: List[dict] = []
         seen: set[str] = set()
-        if _HAS_SITE_HELPER and _SiteHelper is not None:
-            try:
-                lister = getattr(_SiteHelper, "get_sites", None)
-                sites = lister() if callable(lister) else []
-                for item in sites or []:
-                    name = str(getattr(item, "name", "") or "").strip()
-                    if not name or name in seen:
-                        continue
-                    seen.add(name)
-                    domain = str(
-                        getattr(item, "domain", "") or getattr(item, "url", "") or ""
-                    ).strip()
-                    title = f"{name}（{domain}）" if domain else name
-                    options.append({"title": title, "value": name})
-            except Exception as exc:
-                self._log("debug", f"读取站点列表失败：{exc}")
+        try:
+            records = _list_site_records()
+        except Exception as exc:  # pragma: no cover - 取决于宿主环境
+            self._log("debug", f"读取站点列表失败：{exc}")
+            records = []
+        for record in records:
+            name = record["name"]
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            domain = record["domain"]
+            options.append(
+                {
+                    "title": f"{name}（{domain}）" if domain else name,
+                    "value": name,
+                }
+            )
         # 保证当前配的站点一定在选项里，否则下拉会显示空白
         current = self._site_name or "hdsky"
         if current not in seen:
@@ -605,54 +725,41 @@ class Sbzbjz(_PluginBase):
         if explicit:
             return explicit
 
-        if not _HAS_SITE_HELPER or _SiteHelper is None:
-            self._log("warning", "宿主未提供站点辅助模块，读不到 Cookie，自动下注不可用")
-            return None
-
         name = str(self._site_name or "").strip()
-        if not name:
+        domain = str(getattr(self, "_base_url", "") or "").strip()
+        if not name and not domain:
             self._log("warning", "未配置站点名，读不到 Cookie")
             return None
 
-        site = None
-        try:
-            getter = getattr(_SiteHelper, "get_site", None)
-            if callable(getter):
-                site = getter(name)
-            else:
-                lister = getattr(_SiteHelper, "get_sites", None)
-                for item in (lister() if callable(lister) else None) or []:
-                    if getattr(item, "name", None) == name:
-                        site = item
-                        break
-        except Exception as exc:
-            self._log("warning", f"读取站点 {name} 失败：{exc}")
-            return None
+        record = _find_site_record(name, domain)
+        cookie = (record or {}).get("cookie", "")
 
-        cookie = ""
-        if site is not None:
-            for attr_name in ("get_cookie", "cookie"):
-                try:
-                    attr = getattr(site, attr_name, None)
-                    cookie = attr() if callable(attr) else (attr or "")
-                except Exception:
-                    cookie = ""
+        if not cookie:
+            for source in _site_sources():
+                helper_cookie = getattr(source, "get_cookie", None)
+                if not callable(helper_cookie) or inspect.iscoroutinefunction(
+                    helper_cookie
+                ):
+                    continue
+                for argument in (name, domain):
+                    if not argument:
+                        continue
+                    try:
+                        cookie = str(helper_cookie(argument) or "").strip()
+                    except Exception:
+                        cookie = ""
+                    if cookie:
+                        break
                 if cookie:
                     break
 
         if not cookie:
-            try:
-                helper_cookie = getattr(_SiteHelper, "get_cookie", None)
-                if callable(helper_cookie):
-                    cookie = helper_cookie(name) or ""
-            except Exception:
-                cookie = ""
-
-        if not cookie:
-            self._log("warning", f"站点 {name} 的 Cookie 为空，请在站点管理里重新登录")
+            self._log(
+                "warning", f"站点 {name or domain} 的 Cookie 为空，请在站点管理里重新登录"
+            )
             return None
 
-        return str(cookie)
+        return cookie
 
     def _on_request(self, url: str, status: int, elapsed: float) -> None:
         """client 每发一次请求回调一次，用于统计当日请求数。"""

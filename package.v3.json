@@ -3,13 +3,14 @@
     "name": "逮顺捉豹",
     "description": "统计 HDSky 掷骰子板块的顺子与豹子走势并推送魔力参与建议。默认只提示不参与；首轮补齐 200-300 条样本后只做增量，两种玩法返还率均低于 100%。",
     "labels": "站点,统计,提醒",
-    "version": "0.2.6",
+    "version": "0.2.7",
     "icon": "https://raw.githubusercontent.com/yun007001/MoviePilot-Plugins/main/icons/sbzbjz.png",
     "author": "sbzbjz",
     "project_url": "https://github.com/yun007001/MoviePilot-Plugins",
     "level": 1,
     "system_version": ">=3.2.3,<4",
     "history": {
+      "v0.2.7": "修复站点下拉永远空白：站点辅助模块此前被当类方法调用（少了 self 直接 TypeError 又被吞），现改为按后端优先级实例化再调用，并补上 v3 的 app.sdk.network.SitesHelper 与数据库层兜底；顺带修正插件卡片的作者链接。补充使用说明（plugin_readme）与站点访问层回归用例。",
       "v0.2.6": "面板重做为仪表盘：账户卡显示 Sky 用户名与当前魔力值，今日/本周/本月/年度下注数与盈亏（红盈绿亏），逐把开奖结果（骰子+顺子/豹子标签）；配置简化：站点改为从站点管理下拉选择、域名可留空自动推导、新增 Cookie 直填兜底与「保存后运行一次」；底层新增 append-only 流水账本与周期统计。",
       "v0.2.5": "按实站页面校准解析：骰子【】标签放宽为 大/小/顺子/豹子（原只认大/小，顺子豹子必失败）；列表只认标题含「本轮开奖」的帖子，过滤公告/失物认领/分页链接；未开奖帖不再误标失败；详情页改取 page=0 首页；新增正文兜底正则。",
       "v0.2.4": "失败即停真正落地：连续失败达到 failure_limit 时立刻终止本轮扫描（此前要先把本轮 budget 条详情页全部请求失败才停，白烧一天配额）；配套修正离线用例对失败累计语义的断言。",
@@ -19,6 +20,7 @@
       "v0.2.0": "按 HDSky 真实页面适配 NexusPHP 路由（viewtopic/topicid）与标题骰子格式；结算正则锚定「评分总和」；改为魔力点数表述；首次分批补齐 200-300 条样本落盘、之后只追新增开奖。",
       "v0.1.0": "首版：列表页只发现 tid、详情页限量抓取并解析骰子；站点解析规则全部外置为正则，匹配失败即报错不猜值；默认只提示不参与，含当日风控、跨日重置与幂等去重。"
     },
+    "plugin_readme": "https://raw.githubusercontent.com/yun007001/MoviePilot-Plugins/main/plugins.v3/sbzbjz/README.md",
     "release": false
   }
 }

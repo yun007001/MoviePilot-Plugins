@@ -468,5 +468,99 @@ class TestPlugin(unittest.TestCase):
         self.assertIn("disclaimer", stats["data"])
 
 
+class _FakeSiteRow:
+    """模拟 ORM 站点行（属性访问式）。"""
+
+    def __init__(self, name: str, domain: str, cookie: str) -> None:
+        self.name = name
+        self.domain = domain
+        self.cookie = cookie
+
+
+class _FakeSitesHelper:
+    """模拟 v3 的 ``SitesHelper``：**实例方法** + dict 形态站点 + get_indexer。"""
+
+    def __init__(self) -> None:
+        self.rows = [{"name": "hdsky", "domain": "hdsky.me", "cookie": "uid=1&pass=2"}]
+
+    def get_sites(self):
+        return self.rows
+
+    def get_indexer(self, domain):
+        for row in self.rows:
+            if str(row["domain"]) in str(domain):
+                return row
+        return None
+
+
+class _FakeLegacyHelper:
+    """模拟旧版 ``SiteHelper``：实例方法 + ORM 行 + 只有 list()。"""
+
+    def __init__(self) -> None:
+        self.rows = [_FakeSiteRow("hdsky", "https://hdsky.me", "uid=9")]
+
+    def list(self):
+        return self.rows
+
+
+class TestSiteAccess(unittest.TestCase):
+    """站点后端的取数路径。
+
+    回归点：早先实现把**实例方法**当类方法调（``Helper.get_sites()``），
+    少了 self 直接 TypeError 又被 except 吞掉，站点下拉永远为空。
+    """
+
+    def setUp(self) -> None:
+        self.plugin = sbzbjz.Sbzbjz()
+        self._saved = list(sbzbjz._SITE_BACKENDS)
+
+    def tearDown(self) -> None:
+        sbzbjz._SITE_BACKENDS[:] = self._saved
+
+    def test_site_options_from_instance_method(self) -> None:
+        sbzbjz._SITE_BACKENDS[:] = [_FakeSitesHelper]
+        self.plugin._site_name = "hdsky"
+        options = self.plugin._site_options()
+        self.assertEqual(len(options), 1)
+        self.assertEqual(options[0]["value"], "hdsky")
+        self.assertIn("hdsky.me", options[0]["title"])
+
+    def test_current_site_always_present(self) -> None:
+        sbzbjz._SITE_BACKENDS[:] = [_FakeLegacyHelper]
+        self.plugin._site_name = "未配置的站"
+        values = [item["value"] for item in self.plugin._site_options()]
+        self.assertEqual(values[0], "未配置的站")
+
+    def test_cookie_found_by_domain_via_indexer(self) -> None:
+        sbzbjz._SITE_BACKENDS[:] = [_FakeSitesHelper]
+        self.plugin._site_name = "随便写的站名"
+        self.plugin._base_url = "https://hdsky.me"
+        self.assertEqual(self.plugin._cookie_provider(), "uid=1&pass=2")
+
+    def test_cookie_from_orm_list_by_name(self) -> None:
+        sbzbjz._SITE_BACKENDS[:] = [_FakeLegacyHelper]
+        self.plugin._site_name = "hdsky"
+        self.assertEqual(self.plugin._cookie_provider(), "uid=9")
+
+    def test_explicit_cookie_wins(self) -> None:
+        sbzbjz._SITE_BACKENDS[:] = [_FakeSitesHelper]
+        self.plugin._site_name = "hdsky"
+        self.plugin._cookie = "manual=1"
+        self.assertEqual(self.plugin._cookie_provider(), "manual=1")
+
+    def test_derive_base_url(self) -> None:
+        sbzbjz._SITE_BACKENDS[:] = [_FakeLegacyHelper]
+        self.assertEqual(self.plugin._derive_base_url("hdsky"), "https://hdsky.me")
+
+    def test_degrades_without_any_backend(self) -> None:
+        sbzbjz._SITE_BACKENDS[:] = []
+        self.plugin._site_name = "hdsky"
+        self.assertIsNone(self.plugin._cookie_provider())
+        self.assertEqual(self.plugin._derive_base_url("hdsky"), "")
+        self.assertEqual(
+            [item["value"] for item in self.plugin._site_options()], ["hdsky"]
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
