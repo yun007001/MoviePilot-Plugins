@@ -335,7 +335,10 @@ class _FakeClient:
 
     def fetch_thread(self, tid: int, page: int = 1, **_kwargs: object) -> str:
         self.daily_count += 1
-        return "本轮开奖时间: 2026-12-05 06:41:15 【 大 2,3,4 】"
+        return (
+            "本轮开奖时间: 2026-12-05 06:41:15 【 大 2,3,4 】"
+            '<input type="hidden" name="formhash" value="deadbeef1234" />'
+        )
 
     def reply_bet(self, tid: int, message: str, formhash: str, **_kwargs: object) -> str:
         self.daily_count += 1
@@ -361,7 +364,6 @@ class TestPlugin(unittest.TestCase):
         self.plugin._store = self.store
         self.plugin._client = self.client
         self.plugin._notify = False
-        self.plugin._only_notify = True
 
     def tearDown(self) -> None:
         self.plugin.stop_service()
@@ -429,14 +431,18 @@ class TestPlugin(unittest.TestCase):
         state = self.plugin.get_state()
         self.assertIsInstance(state, bool)
         self.assertIs(state, True)
-        # 可读状态说明改用 _state_text()
-        self.assertEqual(self.plugin._state_text(), "运行中")
+        # 可读状态说明改用 _state_text()；读不到 Cookie 时如实提示降级
+        self.assertEqual(
+            self.plugin._state_text(),
+            "运行中（自动下注已降级为只提示：读不到站点 Cookie）",
+        )
 
     def test_bad_pattern_falls_back(self) -> None:
         self.plugin._apply_config({"thread_pattern": "([unclosed"})
         self.assertEqual(self.plugin._thread_pattern, parsers.DEFAULT_THREAD_PATTERN)
 
-    def test_run_round_is_idempotent_and_never_bets_when_only_notify(self) -> None:
+    def test_run_round_is_idempotent_and_no_bet_without_cookie(self) -> None:
+        # 读不到站点 Cookie 时：建议照发、但不回帖（唯一硬闸）。
         first = self.plugin._run_round("test")
         self.assertTrue(first["ok"], first["message"])
         self.assertEqual(first["scanned"], 1)
@@ -450,6 +456,22 @@ class TestPlugin(unittest.TestCase):
         self.assertEqual(len(self.store.history()), 1)
         self.assertEqual(self.client.replies, [])
         self.assertEqual(second["new_records"], 0)
+
+    def test_run_round_bets_when_suggested_and_cookie_present(self) -> None:
+        # 建议即下注：只要策略给出建议且读得到 Cookie，就真正回帖。
+        self.plugin._cookie = "cdb_sid=test123"
+        self.plugin._miss_threshold = {dice.SHUNZI: 0, dice.BAOZI: 0}
+        self.plugin._min_sample = 1
+        self.plugin._min_bet = 500
+        self.plugin._max_bet = 500
+        out = self.plugin._run_round("test")
+        self.assertTrue(out["ok"], out["message"])
+        self.assertEqual(out["action"], strategy.ACTION_BET)
+        self.assertEqual(len(self.client.replies), 1)
+        tid, message, _formhash = self.client.replies[0]
+        self.assertEqual(tid, 777)
+        self.assertIn(out["suggestion"]["play_name"], message)
+        self.assertEqual(len(out["bets"]), 1)
 
     def test_bootstrap_then_incremental(self) -> None:
         """首轮补齐中；样本达标后只翻列表页，不再重复抓老帖详情。"""
@@ -688,7 +710,6 @@ class TestCatchupAndLayout(unittest.TestCase):
         self.plugin._store = self.store
         self.plugin._client = _FakeClient()
         self.plugin._notify = False
-        self.plugin._only_notify = True
 
     def tearDown(self) -> None:
         self.plugin.stop_service()
@@ -767,7 +788,6 @@ class TestStoreNullSafety(unittest.TestCase):
         self.plugin._store = self.store
         self.plugin._client = _FakeClient()
         self.plugin._notify = False
-        self.plugin._only_notify = True
 
     def tearDown(self) -> None:
         self.plugin.stop_service()
@@ -857,7 +877,6 @@ class TestPaging(unittest.TestCase):
         self.plugin._store = self.store
         self.plugin._client = self.client
         self.plugin._notify = False
-        self.plugin._only_notify = True
         self.plugin._max_requests_per_day = 99999
 
     def tearDown(self) -> None:

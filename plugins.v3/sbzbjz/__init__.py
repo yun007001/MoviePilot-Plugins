@@ -5,8 +5,7 @@
 1. **读**：抓列表页发现新帖，抓详情页取三颗骰子的点数与结算结果。
 2. **算**：把历史点数落盘，统计顺子 / 豹子的理论概率、实际频率、
    当前遗漏与最大遗漏，并给出**期望收益为负**的量化提示。
-3. **提示**：默认只推送建议，不下注。只有同时打开 ``auto_bet`` 且
-   关闭 ``dry_run`` 才会真正回帖下注。
+3. **执行**：只要策略给出「建议」，就回帖下注；读不到站点 Cookie 时才退化为只提示。
 
 设计红线
 --------
@@ -52,7 +51,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.12"
+__version__ = "0.2.13"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -462,9 +461,9 @@ class Sbzbjz(_PluginBase):
         # ---- 开关类 ----
         self._enabled = False
         self._notify = True
-        self._only_notify = True
-        self._auto_bet = False
-        self._dry_run = True
+        self._only_notify = False
+        self._auto_bet = True
+        self._dry_run = False
         self._mark_notice_read = False
         self._run_after_save = True
 
@@ -618,9 +617,9 @@ class Sbzbjz(_PluginBase):
 
         self._enabled = _as_bool(cfg.get("enabled"), False)
         self._notify = _as_bool(cfg.get("notify"), True)
-        self._only_notify = _as_bool(cfg.get("only_notify"), True)
-        self._auto_bet = _as_bool(cfg.get("auto_bet"), False)
-        self._dry_run = _as_bool(cfg.get("dry_run"), True)
+        self._only_notify = _as_bool(cfg.get("only_notify"), False)
+        self._auto_bet = _as_bool(cfg.get("auto_bet"), True)
+        self._dry_run = _as_bool(cfg.get("dry_run"), False)
         self._mark_notice_read = _as_bool(cfg.get("mark_notice_read"), False)
         self._run_after_save = _as_bool(cfg.get("run_after_save"), True)
 
@@ -881,10 +880,9 @@ class Sbzbjz(_PluginBase):
             return "未配置站点名"
         if self._store is None:
             return "数据未初始化，请重新保存一次插件配置"
-        wants_bet = self._auto_bet and not self._only_notify and not self._dry_run
-        if wants_bet and self._cookie_provider() is None:
+        if self._cookie_provider() is None:
             return "运行中（自动下注已降级为只提示：读不到站点 Cookie）"
-        return "运行中"
+        return "运行中（建议即下注）"
 
     @staticmethod
     def _to_v3_form(fields: List[dict]) -> List[dict]:
@@ -977,21 +975,21 @@ class Sbzbjz(_PluginBase):
                 "title": "只提示不下注",
                 "type": "switch",
                 "default": self._only_notify,
-                "tooltip": "总开关。打开后无论下面怎么配都不会回帖下注",
+                "tooltip": "已废弃，保留仅兼容旧配置。现在建议即下注，不再区分只提示/下注",
             },
             {
                 "id": "auto_bet",
                 "title": "允许自动下注",
                 "type": "switch",
                 "default": self._auto_bet,
-                "tooltip": f"默认关闭。{strategy.MARKET_BAN_NOTE}",
+                "tooltip": f"已废弃，保留仅兼容旧配置。{strategy.MARKET_BAN_NOTE}",
             },
             {
                 "id": "dry_run",
                 "title": "演练模式",
                 "type": "switch",
                 "default": self._dry_run,
-                "tooltip": "打开时只走完整流程但不真正回帖，用于验证解析与策略",
+                "tooltip": "已废弃，保留仅兼容旧配置。现在建议即下注，不再有空转演练",
             },
             {
                 "id": "mark_notice_read",
@@ -1810,13 +1808,12 @@ class Sbzbjz(_PluginBase):
         self._log("info", "后台样本补齐结束（或已交由定时轮次继续）")
 
     def _can_bet(self) -> Tuple[bool, str]:
-        """四道总闸，任何一道不开都只提示不下注。"""
-        if self._only_notify:
-            return False, "只提示不下注已打开"
-        if not self._auto_bet:
-            return False, "未开启自动下注"
-        if self._dry_run:
-            return False, "演练模式，未真正回帖"
+        """唯一硬闸：读得到站点 Cookie 就回帖，读不到才降级只提示。
+
+        策略一旦给出建议即回帖下注（建议即下注），不再有「只提示不下注」
+        这类静默空转路径；``only_notify`` / ``auto_bet`` / ``dry_run`` 三个
+        开关保留在表单里只是兼容旧配置，不再拦截回帖。
+        """
         if self._cookie_provider() is None:
             return False, "读不到站点 Cookie"
         return True, ""
