@@ -393,6 +393,33 @@ class TestParsers(unittest.TestCase):
         # 正文为空时宁可不算，也不猜
         self.assertIsNone(parsers.extract_settle_for_bet(mine_scored, "", username="sbz"))
 
+    def test_settle_matches_pinyin_and_chinese(self) -> None:
+        """历史记录里正文有拼音（baozi 958）也有中文（豹子 813），两种都要认。
+
+        2026-12-05 的探针显示待结算帖的正文是 ``baozi 958``，而当天新下的注
+        是「豹子 813」。只用一种写法去楼层里找，另一批永远结算不了。
+        """
+        page_cn = (
+            '<div><a href="x#pid1081842">#pid1081842</a>'
+            '<a href="userdetails.php?id=109903">sbz</a>'
+            '<div class="postcontent">豹子 813</div>'
+            "<div>【评分】 2026-12-05 18:59:49 - aoqilajiao -813 评分理由:兑奖</div></div>"
+        )
+        self.assertEqual(
+            parsers.extract_settle_for_bet(page_cn, "baozi 813", username="sbz"),
+            ("lose", 813),
+            "记账存的是拼音，页面是中文，也要匹配上",
+        )
+        self.assertEqual(
+            parsers.extract_settle_for_bet(page_cn, "豹子 813", username="sbz"),
+            ("lose", 813),
+        )
+        variants = parsers.bet_text_variants("豹子 958")
+        self.assertIn("baozi 958", variants)
+        self.assertIn("baozi958", variants)
+        # 只替换开头的玩法词，别把「大概」这种词也改了
+        self.assertNotIn("dagai", parsers.bet_text_variants("大概 5"))
+
 
 # ---------------------------------------------------------------------------
 # 存储：状态机、幂等、风控
@@ -952,6 +979,12 @@ class TestPlugin(unittest.TestCase):
         self.plugin._min_bet = 500
         self.plugin._max_bet = 500
         self.client.pending_tid = 888
+        # 889 是列表里**真实存在的骰子帖**（已开奖），顺延只允许落到它这种帖子上。
+        # 2026-12-05 的教训：86303 被锁后盲顺延到 86304，而 86304 是普通主题帖。
+        self.client.html += (
+            '<a href="forums.php?action=viewtopic&forumid=71&topicid=889">'
+            "本轮开奖时间: 2026-12-05 07:00:00 【 大 1,2,3 】</a>"
+        )
         self.client.reply_response_by_tid[888] = (
             '<td class="text"><b>对不起</b><br />该主题已被锁定，无法回复。</td>'
         )
@@ -1475,6 +1508,50 @@ class TestNotifyPolicy(unittest.TestCase):
         self.assertEqual(len(self.pushed), 1, "只有中奖那局该推")
         self.assertIn("中奖", self.pushed[0]["title"])
         self.assertIn("+780", self.pushed[0]["text"])
+
+    def test_settle_pages_back_to_find_my_floor(self) -> None:
+        """第一页只有 10 楼、找不到我们那条时，必须翻页去找。
+
+        2026-12-05 的实站探针：
+            结算探针 86296｜楼层 10 个｜含正文「baozi 958」的楼层 0 个｜
+            「评分」出现 19 次
+        评分出现 19 次说明帖子早开奖了，只是我们的回复在后面几页；
+        只抓第一页就会永远报「待开奖」。
+        """
+        self.store.record_bet(900, dice.BAOZI, 500, bet_text="baozi 500")
+        pages: list[int] = []
+
+        first_page = (
+            '<div><a href="?action=viewtopic&topicid=900&page=1">2</a>'
+            '<a href="?action=viewtopic&topicid=900&page=2">3</a></div>'
+            + "".join(
+                f'<div><a href="x#pid200{i}">#pid200{i}</a>'
+                f'<a href="userdetails.php?id={i}">u{i}</a>'
+                '<div class="postcontent">baozi 100</div>'
+                f"<div>【评分】 2026-12-05 18:0{i}:00 - bot -100 评分理由:兑奖</div></div>"
+                for i in range(10)
+            )
+        )
+        last_page = (
+            '<div><a href="x#pid3001">#pid3001</a>'
+            '<a href="userdetails.php?id=9">tester</a>'
+            '<div class="postcontent">baozi 500</div>'
+            "<div>【评分】 2026-12-05 18:20:00 - bot -500 评分理由:兑奖</div></div>"
+        )
+
+        def fake_fetch(tid: int, page: int = 0, **_kwargs: object) -> str:
+            pages.append(page)
+            return last_page if page == 2 else first_page
+
+        self.client.fetch_thread = fake_fetch  # type: ignore[method-assign]
+        settled = self.plugin._settle_pending(store=self.store, client=self.client)
+
+        self.assertEqual(settled, 1, "必须翻到第 2 页找到自己那一楼再结算")
+        self.assertEqual(pages[0], 0, "先抓第一页")
+        self.assertIn(2, pages, "第一页命中不了就要往后翻")
+        stats = self.store.period_stats()
+        self.assertEqual(stats["today"]["losses"], 1)
+        self.assertEqual(stats["today"]["pending"], 0)
 
     def test_error_notice_is_deduped(self) -> None:
         self.plugin._notify_error("站点返回 502")

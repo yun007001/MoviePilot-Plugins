@@ -475,6 +475,32 @@ def try_extract_settle(
 #: 比去猜 ``<table class="...">`` 的嵌套可靠得多（各站主题改得五花八门）。
 _PID_ANCHOR_RE = re.compile(r"#pid(\d{6,})")
 
+#: 分页链接里的页码（``page=1`` / ``&amp;page=2``）。
+_PAGE_LINK_RE = re.compile(r"[?&](?:amp;)?page=(\d+)")
+
+
+def extract_last_page(html: str) -> int:
+    """从帖子页里读出**最后一页**的页码（NexusPHP 第一页是 ``page=0``）。
+
+    为什么必须翻页：帖子每页 10 楼，一局下注常有二三十人，我们的回复
+    和紧跟着的【评分】都在后面的页。只抓第一页的后果是「楼层 10 个、
+    含正文的楼层 0 个」——帖子明明早开奖了，插件却一直报「待开奖」。
+
+    Args:
+        html: 帖子页 HTML。
+
+    Returns:
+        最大页码；没有分页链接（只有一页）时返回 0。
+    """
+    if not html:
+        return 0
+    pages = [int(m.group(1)) for m in _PAGE_LINK_RE.finditer(html)]
+    if not pages:
+        return 0
+    # 防御异常值：正常帖子不会有几百页，超过 200 基本是别的链接里带的数字。
+    pages = [p for p in pages if 0 <= p <= 200]
+    return max(pages) if pages else 0
+
 
 def split_floor_blocks(html: str) -> list[str]:
     """把帖子页 HTML 按楼层切开，每块 = 一楼。
@@ -528,9 +554,10 @@ def extract_settle_for_bet(
     if not body:
         # 没有下注正文就无法定位楼层，宁可不结算也不猜。
         return None
+    variants = bet_text_variants(body)
     for block in split_floor_blocks(raw):
         text = strip_tags(block)
-        if body not in text:
+        if not any(v in text for v in variants):
             continue
         if username and username not in text:
             continue
@@ -538,6 +565,44 @@ def extract_settle_for_bet(
         if got is not None:
             return got
     return None
+
+
+#: 玩法词的中英文对照。历史记录里同一笔下注既可能是「豹子 958」也可能是
+#: 「baozi 958」（早期版本用拼音发帖），匹配楼层时两种写法都要认。
+_PLAY_ALIASES: tuple[tuple[str, str], ...] = (
+    ("豹子", "baozi"),
+    ("顺子", "shunzi"),
+    ("大", "da"),
+    ("小", "xiao"),
+)
+
+
+def bet_text_variants(text: str) -> set[str]:
+    """给出下注正文的等价写法集合，用于在楼层里定位我们的回复。
+
+    只替换**开头**的玩法词，避免「大概」「小时」这类正常用字被误替换。
+
+    Args:
+        text: 下注原文，例如 ``豹子 958``。
+
+    Returns:
+        等价写法集合（含原文、去掉空格的写法、中英文互换的写法）。
+    """
+    body = (text or "").strip()
+    if not body:
+        return set()
+    out = {body, body.replace(" ", "")}
+    low = body.lower()
+    for cn, py in _PLAY_ALIASES:
+        if body.startswith(cn):
+            swapped = py + body[len(cn):]
+            out.add(swapped)
+            out.add(swapped.replace(" ", ""))
+        if low.startswith(py):
+            swapped = cn + body[len(py):]
+            out.add(swapped)
+            out.add(swapped.replace(" ", ""))
+    return {v for v in out if v}
 
 
 def settle_probe_hint(raw: str, message: str = "") -> str:
@@ -549,7 +614,8 @@ def settle_probe_hint(raw: str, message: str = "") -> str:
     """
     blocks = split_floor_blocks(raw)
     body = (message or "").strip()
-    mine = [b for b in blocks if body and body in strip_tags(b)]
+    variants = bet_text_variants(body)
+    mine = [b for b in blocks if variants and any(v in strip_tags(b) for v in variants)]
     text = strip_tags(raw)
     marks = text.count("评分")
     sample = ""

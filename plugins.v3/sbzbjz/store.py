@@ -520,8 +520,10 @@ class Store:
             key: {"bets": 0, "staked": 0, "wins": 0, "losses": 0, "profit": 0, "pending": 0}
             for key in starts
         }
-        # 待结算要按 tid 配对算：同一个 tid 既有 bet 又有 settle = 已结算。
-        pending_tids: dict[str, set[int]] = {key: set() for key in starts}
+        # 待结算按**笔**算，不按 tid 去重：一笔记一笔，结算一笔记一笔，
+        # 差值为负就夹到 0（跨周期结算会出现「今天结算的昨天那笔」）。
+        # 早先按 tid 集合算，12 笔下注里若有重复 tid 会显示成 8 笔，数字对不上账。
+        pending_count: dict[str, int] = {key: 0 for key in starts}
         with self._lock:
             ledger = list(self._state.get("ledger") or [])
         for entry in ledger:
@@ -530,7 +532,6 @@ class Store:
                 continue
             kind = entry.get("kind")
             amount = int(entry.get("amount") or 0)
-            tid = int(entry.get("tid") or 0)
             for key, start in starts.items():
                 if ts < start:
                     continue
@@ -538,18 +539,16 @@ class Store:
                 if kind == "bet":
                     bucket["bets"] += 1
                     bucket["staked"] += amount
-                    if tid > 0:
-                        pending_tids[key].add(tid)
+                    pending_count[key] += 1
                 elif kind == "settle":
                     bucket["profit"] += amount
                     if entry.get("result") == "win":
                         bucket["wins"] += 1
                     else:
                         bucket["losses"] += 1
-                    if tid > 0:
-                        pending_tids[key].discard(tid)
+                    pending_count[key] = max(0, pending_count[key] - 1)
         for key in starts:
-            buckets[key]["pending"] = len(pending_tids[key])
+            buckets[key]["pending"] = pending_count[key]
         return buckets
 
 

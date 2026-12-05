@@ -56,7 +56,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.23"
+__version__ = "0.2.24"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -166,6 +166,16 @@ ERROR_NOTICE_INTERVAL = 1800
 #: 时，去首页/控制面板捞一个同样能用。这条兜底是 2026-12-05 那批
 #: 「找不到 formhash，跳过下注」日志的直接对策。
 FORMHASH_FALLBACK_PATHS = ("index.php", "usercp.php")
+
+#: 结算时最多额外翻几页往回找自己的楼层。
+#: 每页 10 楼，下注后一般不会再有太多新楼层，2 页足够覆盖；
+#: 上限存在的意义是别为了让一笔结算把请求配额烧光。
+SETTLE_MAX_EXTRA_PAGES = 3
+
+#: 一轮最多补结算几笔。刚上线时可能积压十几笔待结算，
+#: 一次全补会瞬间发出几十个请求，触发站点配额或风控；
+#: 分两三轮补完更稳，也不影响正确性（帖子开奖后不会变）。
+SETTLE_MAX_PER_ROUND = 6
 
 
 def _now() -> datetime:
@@ -2109,6 +2119,13 @@ class Sbzbjz(_PluginBase):
             tid = int(item.get("tid") or 0)
             if tid <= 0:
                 continue
+            if settled >= SETTLE_MAX_PER_ROUND:
+                # 积压较多时分批补，剩下的下一轮继续（帖子开奖后不会再变）
+                self._log(
+                    "info",
+                    f"本轮已补结算 {settled} 笔，剩余待结算留到下一轮",
+                )
+                break
             # 只认**自己那一楼**的评分：同帖别人的评分（本插件经常和别人一起押）
             # 绝不能算到我们账上。定位靠下注正文，用户名做二次确认。
             bet_text = str(item.get("bet_text") or "").strip()
@@ -2127,10 +2144,36 @@ class Sbzbjz(_PluginBase):
             result = parsers.extract_settle_for_bet(
                 raw, bet_text, self._settle_pattern, username=username
             )
+            probe_raw = raw
+            if result is None:
+                # 关键：一局下注常有二三十人，每页只放 10 楼，我们的回复和紧跟着
+                # 的【评分】都在**后面的页**。只抓第一页的结果是「楼层 10 个、
+                # 含正文的楼层 0 个」——帖子早开奖了，插件却一直报「待开奖」。
+                last = parsers.extract_last_page(raw)
+                tried = 0
+                for page in range(last, 0, -1):
+                    if tried >= SETTLE_MAX_EXTRA_PAGES:
+                        break
+                    tried += 1
+                    try:
+                        page_raw = client.fetch_thread(
+                            tid, page=page, forumid=self._forumids[0]
+                        )
+                    except (AuthError, QuotaExceeded):
+                        raise
+                    except Exception:
+                        # 单页抓失败不中断整轮，下一轮还会再来
+                        break
+                    probe_raw = page_raw
+                    result = parsers.extract_settle_for_bet(
+                        page_raw, bet_text, self._settle_pattern, username=username
+                    )
+                    if result is not None:
+                        break
             if result is None:
                 # 一直结算不了就把现场摊开：楼层数、评分出现几次、命中没有。
                 # 没有这行日志，下一轮还是只能靠猜「到底哪一步没对上」。
-                self._log_settle_probe(tid, raw, bet_text)
+                self._log_settle_probe(tid, probe_raw, bet_text)
                 continue
             # record_settle 内部会同步 day/totals 并把线程置为 ST_SETTLED
             store.record_settle(tid, result[0], result[1])
@@ -2418,9 +2461,20 @@ class Sbzbjz(_PluginBase):
                         else:
                             bet_text = str(result.get("bet_text") or "")
                             # 目标帖随时可能到点被自动锁定（站点开奖即锁帖）。
-                            # 话题 id 是连号的，被锁就顺延到下一帖——那正是新一轮。
-                            # 只顺延两次，避免在异常情况下连发。
-                            candidates = [target, target + 1, target + 2]
+                            # 被锁就换**列表里真实存在的骰子帖**重试，最多顺延两次。
+                            # 不能盲目用 tid+1：2026-12-05 日志里 86303 被锁后顺延到
+                            # 86304，而 86304 是普通主题帖，差点往无关帖子里回「豹子 813」。
+                            dice_tids = sorted(
+                                {
+                                    int(x)
+                                    for x in (out.get("recent_tids") or [])
+                                    if int(x) >= int(target)
+                                }
+                            )
+                            candidates = [int(target)]
+                            for extra in dice_tids:
+                                if extra != int(target) and len(candidates) < 3:
+                                    candidates.append(extra)
                             sent = False
                             last_verdict = ""
                             for idx, tid_try in enumerate(candidates):
@@ -2459,10 +2513,10 @@ class Sbzbjz(_PluginBase):
                                             break
                                         last_verdict = verdict
                                 if "锁定" in verdict and idx + 1 < len(candidates):
-                                    # 被锁 = 这一帖已经开奖，换下一帖再来
+                                    # 被锁 = 这一帖已经开奖，换列表里下一个骰子帖再来
                                     self._log(
                                         "info",
-                                        f"帖子 {tid_try} 已开奖锁定，顺延到 {tid_try + 1} 重试",
+                                        f"帖子 {tid_try} 已开奖锁定，顺延到 {candidates[idx + 1]} 重试",
                                     )
                                     continue
                                 self._log(
