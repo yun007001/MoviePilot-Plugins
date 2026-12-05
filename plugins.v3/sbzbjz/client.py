@@ -1,4 +1,4 @@
-"""网络层：只负责把 HTTP 请求发出去，并把响应原样带回来。
+﻿"""网络层：只负责把 HTTP 请求发出去，并把响应原样带回来。
 
 这一层**不做三件事**：
 1. 不解析页面 —— 解析在 :mod:`parsers`，失败要抛 :class:`parsers.ParseError`；
@@ -455,24 +455,24 @@ class SkyClient:
                     body_text = ""
                 if status in (401, 403):
                     # 凭据问题，重试只会更快被封
-                    self._log("warning", f"{method} {mask(url, 200)} -> {status}，Cookie 可能已失效")
+                    self._log("warning", f"{method} {mask(url, limit=200)} -> {status}，Cookie 可能已失效")
                     raise AuthError(
-                        f"HTTP {status}：Cookie 可能已失效或权限不足（{mask(url, 200)}）"
+                        f"HTTP {status}：Cookie 可能已失效或权限不足（{mask(url, limit=200)}）"
                     ) from exc
                 if status in NO_RETRY_STATUS:
-                    raise ResponseError(status, mask(url, 200), body_text) from exc
-                last_error = ResponseError(status, mask(url, 200), body_text)
-                self._log("warning", f"{method} {mask(url, 200)} -> {status}，准备退避重试")
+                    raise ResponseError(status, mask(url, limit=200), body_text) from exc
+                last_error = ResponseError(status, mask(url, limit=200), body_text)
+                self._log("warning", f"{method} {mask(url, limit=200)} -> {status}，准备退避重试")
             except urllib.error.URLError as exc:
                 reason = getattr(exc, "reason", exc)
-                last_error = NetworkError(f"连接失败：{mask(reason, 200)}")
-                self._log("warning", f"{method} {mask(url, 200)} 连接失败：{mask(reason, 200)}")
+                last_error = NetworkError(f"连接失败：{mask(reason, limit=200)}")
+                self._log("warning", f"{method} {mask(url, limit=200)} 连接失败：{mask(reason, limit=200)}")
             except TimeoutError as exc:
                 last_error = NetworkError(f"请求超时（{self.timeout:.0f} 秒）")
-                self._log("warning", f"{method} {mask(url, 200)} 超时")
+                self._log("warning", f"{method} {mask(url, limit=200)} 超时")
             except OSError as exc:
-                last_error = NetworkError(f"网络异常：{mask(exc, 200)}")
-                self._log("warning", f"{method} {mask(url, 200)} 网络异常：{mask(exc, 200)}")
+                last_error = NetworkError(f"网络异常：{mask(exc, limit=200)}")
+                self._log("warning", f"{method} {mask(url, limit=200)} 网络异常：{mask(exc, limit=200)}")
 
             if attempt >= self.max_retry:
                 break
