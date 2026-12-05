@@ -191,16 +191,21 @@ class TestParsers(unittest.TestCase):
         self.assertIn("下注", hint)
 
     def test_reply_posts_to_action_post_with_id_and_type(self) -> None:
-        """提交目标必须是 ``?action=post``（含 id / type=reply / body）。
+        """提交目标必须是 ``?action=post``（含 id / type=reply / body / submit）。
 
         2026-12-05 的真实故障：往 ``?action=reply`` POST，站点只把表单页再吐
         回来，200 且没有报错，于是「看起来下注成功、帖子里根本没有回复」。
         """
         calls: list[dict] = []
 
-        def fake_post(path: str, **kwargs: object) -> str:
-            calls.append({"path": path, **kwargs})
-            return "<div>豹子 958</div>"
+        def fake_request(method: str, path: str, **kwargs: object) -> object:
+            calls.append({"method": method, "path": path, **kwargs})
+            return sb_client.Response(
+                url="https://hdsky.me/forums.php?action=viewtopic&topicid=86296",
+                status=200,
+                text="<div>豹子 958</div>",
+                elapsed=0.1,
+            )
 
         sky = sb_client.SkyClient(
             base_url="https://hdsky.me",
@@ -209,18 +214,21 @@ class TestParsers(unittest.TestCase):
             max_interval=0,
             sleeper=lambda _s: None,
         )
-        sky.post = fake_post  # type: ignore[method-assign]
-        sky.reply_bet(86296, "豹子 958", "")
+        sky.request = fake_request  # type: ignore[method-assign]
+        resp = sky.reply_bet(86296, "豹子 958", "")
 
         self.assertEqual(len(calls), 1)
         call = calls[0]
+        self.assertEqual(call["method"], "POST")
         self.assertEqual(call["path"], "forums.php")
         self.assertEqual(call["params"], {"action": "post"})
         self.assertEqual(
             call["data"],
-            {"id": 86296, "type": "reply", "body": "豹子 958"},
-            "字段名照站点表单来：id / type=reply / body，且不带空 formhash",
+            {"id": 86296, "type": "reply", "body": "豹子 958", "submit": "提交"},
+            "字段名照站点表单来：id / type=reply / body / submit，且不带空 formhash",
         )
+        # 必须把完整 Response 交给上层：失败时要靠 status / 落点 URL 定位病因
+        self.assertEqual(getattr(resp, "status", 0), 200)
 
     def test_reply_result_requires_echo(self) -> None:
         """没回显回复正文 = 未确认，不能记成已下注。"""
@@ -229,6 +237,61 @@ class TestParsers(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertIn("未确认", detail)
+
+    def test_echo_only_inside_textarea_is_not_success(self) -> None:
+        """正文只出现在编辑框里 = 校验没过、表单被回填，不是新楼层。"""
+        page = (
+            '<form id="compose" action="?action=post" method="post">'
+            '<input type="hidden" name="id" value="86298" />'
+            '<textarea name="body">豹子 805</textarea></form>'
+        )
+        ok, detail = sb_client.reply_result(page, "豹子 805")
+        self.assertFalse(ok)
+        self.assertIn("编辑框", detail)
+
+    def test_echo_in_post_body_is_success(self) -> None:
+        page = (
+            '<form id="compose" action="?action=post"><textarea name="body"></textarea></form>'
+            '<table class="post"><td class="text">豹子 805</td></table>'
+        )
+        ok, detail = sb_client.reply_result(page, "豹子 805")
+        self.assertTrue(ok, detail)
+
+    def test_reply_digest_flags_the_important_things(self) -> None:
+        """失败的证据要一眼看懂：长度 / 是否表单页 / 正文有没有回显。"""
+        page = (
+            '<form id="compose" action="?action=post">'
+            '<input type="hidden" name="id" value="1" /></form>'
+            '<div>本站要求先登录</div>'
+        )
+        digest = sb_client.reply_digest(page, message="豹子 805")
+        self.assertIn("长度", digest)
+        self.assertIn("仍是回复表单页", digest)
+        self.assertIn("正文未回显", digest)
+        self.assertIn("本站要求先登录", digest)
+
+    def test_compose_form_hint_lists_hidden_fields(self) -> None:
+        """必须能把站点原生 compose 表单整段抠出来（含所有 hidden 字段）。"""
+        page = (
+            '<form id="search"><input name="q" /></form>'
+            '<form id="compose" name="compose" method="post" action="?action=post">'
+            '<input type="hidden" name="id" value="86298" />'
+            '<input type="hidden" name="type" value="reply" />'
+            '<textarea name="body"></textarea>'
+            '<input type="submit" name="submit" value="提交" /></form>'
+        )
+        hint = sb_client.compose_form_hint(page)
+        self.assertIn("compose", hint)
+        self.assertIn('name="id"', hint)
+        self.assertIn('name="type"', hint)
+        self.assertIn('name="submit"', hint)
+
+    def test_response_text_accepts_both_shapes(self) -> None:
+        """兼容老代码传纯字符串、新代码传 Response。"""
+        self.assertEqual(sb_client.response_text("<b>x</b>"), "<b>x</b>")
+        resp = sb_client.Response(url="u", status=200, text="abc", elapsed=0.0)
+        self.assertEqual(sb_client.response_text(resp), "abc")
+        self.assertEqual(sb_client.response_text(None), "")
 
     def test_mask_never_leaks(self) -> None:
         secret = "abcdefghijklmnopqrstuvwxyz"

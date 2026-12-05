@@ -44,6 +44,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from html import unescape as html_unescape
 from typing import Any, Callable, Mapping
 
 # -- 默认参数（全部可被配置覆盖）--------------------------------------------
@@ -572,8 +573,8 @@ class SkyClient:
         forumid: int = 71,
         path: str = "forums.php",
         extra: Mapping[str, Any] | None = None,
-    ) -> str:
-        """回复帖子（魔力玩法参与）。
+    ) -> Response:
+        """回复帖子（魔力玩法参与）。返回完整 :class:`Response`，不是纯文本。
 
         **提交目标是** ``forums.php?action=post``，不是 ``?action=reply``。
         2026-12-05 从实站页面取样确认：帖子页/回复页的回复表单都是
@@ -597,10 +598,14 @@ class SkyClient:
             extra: 额外表单字段。
         """
         token = (formhash or "").strip()
+        # 字段完全照抄站点表单：``id``=topicid、``type``=reply、``body``=正文，
+        # 外加提交按钮的 ``submit``（NexusPHP 服务端不读它，但浏览器一定会带，
+        # 带上更贴近真实提交，不会有副作用）。
         payload: dict[str, Any] = {
             "id": int(tid),
             "type": "reply",
             "body": message,
+            "submit": "提交",
         }
         if token:
             payload["formhash"] = token
@@ -609,7 +614,10 @@ class SkyClient:
         params: dict[str, Any] = {"action": "post"}
         if token:
             params["formhash"] = token
-        return self.post(
+        # 返回完整 Response 而不是纯文本：失败时要靠 ``status`` 和最终落点 URL
+        # 判断到底是「被重定向去登录了」「被拒」还是「静默吞掉」。
+        return self.request(
+            "POST",
             path,
             params=params,
             data=payload,
@@ -720,9 +728,12 @@ REPLY_REJECT_MARKERS: tuple[str, ...] = (
     "来路不明",
     "formhash",
     "两次发表",
+    "重复发表",
     "灌水",
     "禁止回复",
     "帖子已被锁定",
+    "主题已被锁定",
+    "已被锁定",
     "无法回复",
     "没有权限",
     "权限不足",
@@ -730,18 +741,69 @@ REPLY_REJECT_MARKERS: tuple[str, ...] = (
     "对不起，您",
 )
 
+#: 回帖失败时最常见的原因就是「正文被塞回编辑框」——站点把表单重新渲染了一遍
+#: 并保留用户输入（校验没过），这时候正文其实**出现在页面里**，但那是编辑框，
+#: 不是新楼层。判定时必须把 textarea 里的内容排除，否则会误判成功。
+_TEXTAREA_RE = re.compile(r"<textarea[^>]*>.*?</textarea>", re.I | re.S)
 
-def reply_result(text: str, message: str = "") -> tuple[bool, str]:
+
+def response_text(resp: Any) -> str:
+    """兼容 ``Response`` 与纯字符串。"""
+    if resp is None:
+        return ""
+    text = getattr(resp, "text", None)
+    return text if isinstance(text, str) else str(resp)
+
+
+def strip_textareas(html: str) -> str:
+    """把所有 ``<textarea>`` 整段去掉，只留正文区域的 HTML。"""
+    if not html:
+        return ""
+    return _TEXTAREA_RE.sub(" ", html)
+
+
+def reply_digest(text: str, *, limit: int = 300, message: str = "") -> str:
+    """把一次回帖响应压成**一行能读懂的证据**。
+
+    2026-12-05 的教训：只看「有没有报错」永远查不出「静默吞掉」。所以这里
+    强制记录四件事——HTTP 落点由调用方补，正文里再加：页面长度、是否仍是
+    登录/表单页、正文有没有回显、去掉标签后的开头文字（站点原话就在里面）。
+    """
+    if not text:
+        return "响应为空"
+    plain = re.sub(r"<script[^>]*>.*?</script>", " ", text, flags=re.I | re.S)
+    plain = re.sub(r"<style[^>]*>.*?</style>", " ", plain, flags=re.I | re.S)
+    plain = re.sub(r"<[^>]+>", " ", plain)
+    plain = html_unescape(plain)
+    plain = re.sub(r"\s+", " ", plain).strip()
+    flags: list[str] = [f"长度 {len(text)}"]
+    if re.search(r'<form[^>]+action\s*=\s*["\']?[^"\'>]*action=post', text, re.I):
+        flags.append("仍是回复表单页")
+    if re.search(r"(?i)(takelogin|login\.php)", text):
+        flags.append("出现登录页痕迹")
+    body = (message or "").strip()
+    if body:
+        flags.append("正文回显" if body in text else "正文未回显")
+        if body in strip_textareas(text):
+            flags.append("正文在正文区")
+        elif body in text:
+            flags.append("正文只在编辑框")
+    snippet = plain[:limit]
+    return "；".join(flags) + f"；正文开头…{snippet}…"
+
+
+def reply_result(resp: Any, message: str = "") -> tuple[bool, str]:
     """判一次回帖到底成没成，返回 ``(是否成功, 给日志的一句话)``。
 
     为什么要判：``urllib`` 拿到 200 不代表下注成功。2026-12-05 就吃过一次——
     往 ``?action=reply`` 提交，站点把**表单页**原样吐回来，没有半个错字，
     插件于是记成「已下注」，可帖子里根本没多出一条回复。
 
-    所以判定标准是**正向确认**：回复正文必须出现在返回页里（NexusPHP 成功
-    提交后会跳到帖子页，新楼层就在其中）。没有回显就一律算「未确认」，
-    不计入已下注，但把响应片段写进日志便于下一步定位。
+    判定标准是**正向确认**：回复正文必须出现在返回页的**正文区**里（NexusPHP
+    成功提交后会跳到帖子页，新楼层就在其中）。只出现在 ``<textarea>`` 里不算，
+    那是校验没过、表单被重新渲染并回填了输入。
     """
+    text = response_text(resp)
     if not text:
         return False, "站点返回空响应"
     for marker in REPLY_REJECT_MARKERS:
@@ -750,12 +812,13 @@ def reply_result(text: str, message: str = "") -> tuple[bool, str]:
             snippet = re.sub(r"\s+", " ", text[max(0, pos - 80): pos + 120])
             return False, f"站点拒绝（命中「{marker}」）：…{snippet}…"
     body = (message or "").strip()
+    if body and body in strip_textareas(text):
+        return True, "返回页正文区已出现本次回复"
     if body and body in text:
-        return True, "返回页里已出现本次回复正文"
+        return False, f"未确认：正文只出现在编辑框里（疑似校验未过）；{reply_digest(text, message=body)}"
     # 没回显正文：可能是被静默吞掉（提交目标/字段不对），也可能是页面做了转义。
     # 两种都不许记账，只留证据。
-    snippet = re.sub(r"\s+", " ", text[:220])
-    return False, f"未确认：返回页里找不到本次回复正文，响应开头…{snippet}…"
+    return False, f"未确认：{reply_digest(text, message=body)}"
 
 
 # -- 页面探针 ---------------------------------------------------------------
@@ -810,8 +873,29 @@ def page_probe_hint(html: str, *, keyword: str = "下注", limit: int = 220) -> 
     return "；".join(parts)
 
 
+def compose_form_hint(html: str, limit: int = 700) -> str:
+    """把站点原生回复表单 ``<form id="compose">`` 整段抠出来（截断）。
+
+    这是「浏览器到底提交了什么」的唯一权威来源：只有把这一段的 hidden
+    字段全看见，才能确定我们的 payload 是不是少了字段，而不是靠猜。
+    """
+    if not html:
+        return "响应为空"
+    match = re.search(r"<form[^>]*\bid\s*=\s*[\"']?compose[\"']?[^>]*>", html, re.I)
+    if not match:
+        return "页面里没有 id=compose 的表单"
+    start = match.start()
+    end = html.lower().find("</form>", start)
+    block = html[start: end + 7 if end > 0 else start + limit]
+    block = re.sub(r"\s+", " ", block).strip()
+    if len(block) > limit:
+        block = block[:limit] + "…"
+    return f"compose 表单 {block}"
+
+
 __all__ = [
     "AuthError",
+    "compose_form_hint",
     "DEFAULT_BASE_URL",
     "DEFAULT_MAX_INTERVAL",
     "DEFAULT_MAX_RETRY",
@@ -826,8 +910,11 @@ __all__ = [
     "QuotaExceeded",
     "Response",
     "ResponseError",
+    "reply_digest",
     "reply_result",
+    "response_text",
     "SkyClient",
+    "strip_textareas",
     "Throttle",
     "find_formhash",
     "mask",

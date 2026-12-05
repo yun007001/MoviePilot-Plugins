@@ -40,6 +40,7 @@ from .client import (
     QuotaExceeded,
     ResponseError,
     SkyClient,
+    compose_form_hint,
     find_formhash,
     formhash_hint,
     mask,
@@ -55,7 +56,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.19"
+__version__ = "0.2.20"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -547,6 +548,8 @@ class Sbzbjz(_PluginBase):
         # 页面探针：同一类页面每个进程只打一次。把「抓回来的页面到底有什么
         # 表单/输入框/令牌字段」写进日志，站点改模板时不必再从零猜（零额外请求）。
         self._probed: set[str] = set()
+        # compose 表单（浏览器真正提交的那一张）只打一次，避免刷屏
+        self._probed_compose: bool = False
         # 样本补齐时缓存的待解析 tid 队列：翻页发现一次，跨轮次慢慢啃，
         # 避免每轮都重翻 20 页列表被限速拖到“一辈子凑不齐 250 条”。
         self._tids_backlog: List[int] = []
@@ -632,6 +635,7 @@ class Sbzbjz(_PluginBase):
         try:
             self._formhash_cache.clear()
             self._probed.clear()
+            self._probed_compose = False
         except Exception:
             pass
 
@@ -1874,6 +1878,14 @@ class Sbzbjz(_PluginBase):
         self._probed.add(label)
         try:
             self._log("info", f"[站点探针] {label}｜" + page_probe_hint(html, keyword=keyword))
+            # 回复页是下注的必经入口，光有「有哪些 input 名」还不够——
+            # 必须看清 compose 表单里所有 hidden 字段（浏览器到底提交了什么）。
+            if self._probed_compose:
+                return
+            hint = compose_form_hint(html)
+            if "compose" in hint:
+                self._probed_compose = True
+                self._log("info", f"[站点探针] {label}｜{hint}")
         except Exception:
             pass
 
@@ -2324,9 +2336,13 @@ class Sbzbjz(_PluginBase):
                             if not sent:
                                 # **绝不**把被拒的回帖记成已下注：记了就会让
                                 # 面板盈亏和站点真实流水对不上。
+                                # 同时把 HTTP 状态与最终落点写出来——「302 去了
+                                # login.php」和「原地 200 静默」是两种完全不同的病因。
+                                status = getattr(resp, "status", 0)
+                                final = mask(getattr(resp, "url", "") or "", limit=160)
                                 self._log(
                                     "warning",
-                                    f"帖子 {target} 回帖未被接受：{verdict}",
+                                    f"帖子 {target} 回帖未被接受（HTTP {status} → {final}）：{verdict}",
                                 )
                                 store.record_error(f"回帖被拒 tid={target}：{verdict}")
                             else:
