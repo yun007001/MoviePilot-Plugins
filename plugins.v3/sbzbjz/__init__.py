@@ -52,7 +52,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.8"
+__version__ = "0.2.9"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -513,6 +513,10 @@ class Sbzbjz(_PluginBase):
         self._running = False
         self._stop_event = threading.Event()
         self._bootstrap_thread: Optional[threading.Thread] = None
+        # 开奖窗口内定时轮次撞上长轮次（多为 bootstrap）时登记补跑，
+        # 当前轮一结束就立刻补一轮，绝不把开奖窗口内的采集请求丢掉。
+        self._catchup_pending = False
+        self._catchup_thread: Optional[threading.Thread] = None
         self._last_result: Dict[str, Any] = {}
         self._last_error = ""
         # 线程内临时缓存的 formhash：只存内存，stop_service 时清空
@@ -593,6 +597,8 @@ class Sbzbjz(_PluginBase):
             self._client = None
             self._store = None
             self._bootstrap_thread = None
+            self._catchup_pending = False
+            self._catchup_thread = None
         try:
             self._formhash_cache.clear()
         except Exception:
@@ -1442,50 +1448,60 @@ class Sbzbjz(_PluginBase):
             )
         recent_html = "".join(rows) if rows else '<div style="opacity:.7">暂无开奖记录</div>'
 
-        # ---- 命中统计表 ----
-        stat_rows = ""
+        # ---- 统计表：表头与数据用同一份列定义，杜绝列数错位 ----
+        # 截图曾出现「表头 7 列、数据 6 列」导致整行左移一位，
+        # 根因是表头写死、数据行由 format 拼字符串，两处各自维护会漂移。
+        _cell = "padding:4px 6px;text-align:right;white-space:nowrap"
+        _cell0 = "padding:4px 6px;text-align:left;white-space:nowrap"
+        _head = "padding:4px 6px;text-align:right;white-space:nowrap;opacity:.75;font-weight:500"
+        _head0 = "padding:4px 6px;text-align:left;white-space:nowrap;opacity:.75;font-weight:500"
+
+        def _table(headers: List[str], rows: List[List[Any]]) -> str:
+            head = "".join(
+                f'<th style="{_head0 if i == 0 else _head}">{esc(h)}</th>'
+                for i, h in enumerate(headers)
+            )
+            body = "".join(
+                "<tr>" + "".join(
+                    f'<td style="{_cell0 if i == 0 else _cell}">{esc(str(v))}</td>'
+                    for i, v in enumerate(row)
+                ) + "</tr>"
+                for row in rows
+            )
+            return (
+                '<table style="width:100%;border-collapse:collapse;font-size:13px;'
+                'table-layout:auto">'
+                f"<thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
+            )
+
+        stat_headers = ["玩法", "样本", "命中", "实际命中率", "理论概率", "当前遗漏", "最大遗漏"]
+        stat_rows_data: List[List[Any]] = []
         for key in (dice.SHUNZI, dice.BAOZI):
             row = (summary.get("stats") or {}).get(key) or {}
-            stat_rows += (
-                "<tr><td>{name}</td><td>{total}</td><td>{hits}</td>"
-                "<td>{rate:.2f}%</td><td>{theory:.2f}%</td>"
-                "<td>{cur}</td><td>{mx}</td></tr>"
-            ).format(
-                name=esc(str(row.get("name") or "")),
-                total=int(row.get("total") or 0),
-                hits=int(row.get("hits") or 0),
-                rate=float(row.get("rate") or 0) * 100,
-                theory=float(row.get("theory") or 0) * 100,
-                cur=int(row.get("current_miss") or 0),
-                mx=int(row.get("max_miss") or 0),
-            )
-        stat_table = (
-            '<table style="width:100%;border-collapse:collapse;font-size:13px">'
-            "<thead><tr><th>玩法</th><th>样本</th><th>命中</th><th>实际命中率</th>"
-            "<th>理论概率</th><th>当前遗漏</th><th>最大遗漏</th></tr></thead>"
-            f"<tbody>{stat_rows}</tbody></table>"
-        )
+            stat_rows_data.append([
+                row.get("name") or "",
+                int(row.get("total") or 0),
+                int(row.get("hits") or 0),
+                f'{float(row.get("rate") or 0) * 100:.2f}%',
+                f'{float(row.get("theory") or 0) * 100:.2f}%',
+                int(row.get("current_miss") or 0),
+                int(row.get("max_miss") or 0),
+            ])
+        stat_table = _table(stat_headers, stat_rows_data)
 
-        rate_rows = ""
+        rate_headers = ["玩法", "中奖组合", "概率", "赔率", "公平赔率", "返还率", "庄家优势"]
+        rate_rows_data: List[List[Any]] = []
         for row in summary.get("table") or []:
-            rate_rows += (
-                "<tr><td>{play}</td><td>{hits}</td><td>{prob}</td>"
-                "<td>{payout}</td><td>{fair}</td><td>{rr}</td><td>{edge}</td></tr>"
-            ).format(
-                play=esc(str(row.get("play") or "")),
-                hits=esc(str(row.get("hits") or "")),
-                prob=esc(str(row.get("prob") or "")),
-                payout=esc(str(row.get("payout") or "")),
-                fair=esc(str(row.get("fair") or "")),
-                rr=esc(str(row.get("return_rate") or "")),
-                edge=esc(str(row.get("house_edge") or "")),
-            )
-        rate_table = (
-            '<table style="width:100%;border-collapse:collapse;font-size:13px">'
-            "<thead><tr><th>玩法</th><th>中奖组合</th><th>概率</th><th>赔率</th>"
-            "<th>公平赔率</th><th>返还率</th><th>庄家优势</th></tr></thead>"
-            f"<tbody>{rate_rows}</tbody></table>"
-        )
+            rate_rows_data.append([
+                row.get("play") or "",
+                row.get("hits") or "",
+                row.get("prob") or "",
+                row.get("payout") or "",
+                row.get("fair") or "",
+                row.get("return_rate") or "",
+                row.get("house_edge") or "",
+            ])
+        rate_table = _table(rate_headers, rate_rows_data)
 
         notice = str(last.get("notice") or self._last_error or "本轮还没有执行记录")
         elements = [
@@ -1760,7 +1776,11 @@ class Sbzbjz(_PluginBase):
                 self._log("debug", f"缓存用户条失败：{exc}")
 
     def _bootstrap_worker(self) -> None:
-        """连续调用轻量轮次直到样本补齐。任一失败或无新帖即停，交给 cron。"""
+        """连续调用轻量轮次直到样本补齐。任一失败或无新帖即停，交给 cron。
+
+        每轮之间若开奖窗口有补跑在等，就让出互斥锁并等补跑先完成——
+        否则 bootstrap 会连着占锁，把整点/半点的实时采集全部饿死。
+        """
         self._log("info", "后台样本补齐启动")
         while not self._stop_event.is_set() and self._enabled and self._store is not None:
             try:
@@ -1768,6 +1788,13 @@ class Sbzbjz(_PluginBase):
                     break
             except Exception:
                 break
+            # 让补跑优先：等待正在跑的补跑线程结束，再决定是否继续补样本
+            with self._lock:
+                catchup = self._catchup_thread
+            if catchup is not None and catchup.is_alive():
+                self._log("info", "开奖窗口有补跑在进行，样本补齐暂让")
+                catchup.join(timeout=120)
+                continue
             result = self._run_round("bootstrap")
             if not result.get("ok") or int(result.get("new_records") or 0) <= 0:
                 break
@@ -1920,17 +1947,28 @@ class Sbzbjz(_PluginBase):
         with self._lock:
             if self._running:
                 # 不调用 _finish：否则会覆盖正在执行那一轮的 _last_result/_last_error
-                self._log("info", "上一轮尚未结束，本轮跳过")
+                # 关键：开奖窗口内的定时轮次撞上长轮次（bootstrap）时不能丢，
+                # 登记补跑，等当前轮结束由 finally 立刻补一轮。
+                # catchup/bootstrap 自己被挡时不重复登记，避免连环补跑
+                if trigger not in ("catchup", "bootstrap"):
+                    self._catchup_pending = True
+                    self._log("info", "上一轮尚未结束，已登记补跑（开奖不漏抓）")
+                else:
+                    self._log("info", "上一轮尚未结束，本轮跳过")
                 return {
                     "trigger": trigger,
                     "started_at": out["started_at"],
                     "ok": False,
-                    "message": "上一轮尚未结束，本轮跳过",
+                    "message": "上一轮尚未结束，本轮跳过（已登记补跑）"
+                    if self._catchup_pending else "上一轮尚未结束，本轮跳过",
                     "scanned": 0,
                     "new_records": 0,
                     "settled": 0,
                 }
             self._running = True
+            if trigger == "catchup":
+                # 只有补跑真正拿到锁才消费登记标志；被挡时保留，下一次继续补
+                self._catchup_pending = False
 
         try:
             if not self._enabled:
@@ -2109,11 +2147,32 @@ class Sbzbjz(_PluginBase):
         finally:
             with self._lock:
                 self._running = False
+                need_catchup = bool(self._catchup_pending)
             if self._store is not None:
                 try:
                     self._store.save()
                 except Exception as exc:
                     self._log("warning", f"轮次落盘失败：{exc}")
+            # 当前长轮次刚释放锁，立刻补跑一轮实时采集。
+            # 补跑轮次的 trigger 是 catchup，它自己被挡时不会再登记，避免连环补跑。
+            if need_catchup and not self._stop_event.is_set() and self._enabled:
+                self._kick_catchup()
+
+    def _kick_catchup(self) -> None:
+        """起一轮补跑；已有补跑线程在跑就不重复起。"""
+        with self._lock:
+            if self._catchup_thread is not None and self._catchup_thread.is_alive():
+                return
+            try:
+                self._catchup_thread = threading.Thread(
+                    target=self._run_round,
+                    kwargs={"trigger": "catchup"},
+                    name="sbzbjz-catchup",
+                    daemon=True,
+                )
+                self._catchup_thread.start()
+            except Exception as exc:
+                self._log("warning", f"启动补跑失败：{exc}")
 
     def _mark_read_best_effort(self, formhash: str = "") -> None:
         """标记已读是清洁工作，失败只记 debug，绝不影响主流程。"""

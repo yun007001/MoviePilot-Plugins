@@ -666,5 +666,84 @@ class TestSchedule(unittest.TestCase):
             sbzbjz.CronTrigger = saved_trigger  # type: ignore[assignment]
 
 
+class TestCatchupAndLayout(unittest.TestCase):
+    """开奖窗口内的轮次不能被 bootstrap 长轮次吃掉；统计表必须列对齐。"""
+
+    def setUp(self) -> None:
+        self.plugin = sbzbjz.Sbzbjz()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = store.Store(self._tmp.name)
+        self.store.load()
+        self.plugin._enabled = True
+        self.plugin._store = self.store
+        self.plugin._client = _FakeClient()
+        self.plugin._notify = False
+        self.plugin._only_notify = True
+
+    def tearDown(self) -> None:
+        self.plugin.stop_service()
+        self._tmp.cleanup()
+
+    def test_cron_blocked_by_long_round_registers_catchup(self) -> None:
+        p = self.plugin
+        # 模拟 bootstrap 长轮次占锁
+        p._running = True
+        out = p._run_round("cron")
+        self.assertFalse(out.get("ok"))
+        self.assertIn("补跑", str(out.get("message")))
+        self.assertTrue(p._catchup_pending, "定时轮次被挡必须登记补跑")
+
+    def test_catchup_consumes_flag_when_it_gets_lock(self) -> None:
+        p = self.plugin
+        p._catchup_pending = True
+        # 让它经过风控后尽早退出：禁用插件即可走 _finish(False)
+        p._enabled = False
+        p._run_round("catchup")
+        self.assertFalse(p._catchup_pending, "补跑真正拿锁后应消费登记标志")
+        self.assertEqual(p._last_result.get("trigger"), "catchup")
+
+    def test_catchup_blocked_does_not_duplicate_flag(self) -> None:
+        p = self.plugin
+        p._running = True
+        p._catchup_pending = True
+        p._run_round("catchup")  # 被挡
+        # 仍只有一条登记，没有新增（本测试只验证标志未被误清/误加）
+        self.assertTrue(p._catchup_pending)
+
+    def test_stop_service_clears_catchup_state(self) -> None:
+        p = self.plugin
+        p._catchup_pending = True
+        p.stop_service()
+        self.assertFalse(p._catchup_pending)
+        self.assertIsNone(p._catchup_thread)
+
+    def test_stat_tables_headers_and_cells_aligned(self) -> None:
+        import re as _re
+        elements = self.plugin.get_page()
+        html = "\n".join(
+            str(body.get("html") or "")
+            for e in elements
+            for body in e.get("content", [])
+            if isinstance(body, dict)
+        )
+        tables = _re.findall(r"<table.*?</table>", html, flags=_re.S)
+        self.assertEqual(len(tables), 2, "应有两个统计表")
+        for table in tables:
+            head = _re.search(r"<thead>(.*?)</thead>", table, flags=_re.S)
+            body = _re.search(r"<tbody>(.*?)</tbody>", table, flags=_re.S)
+            self.assertIsNotNone(head)
+            self.assertIsNotNone(body)
+            th_count = len(_re.findall(r"<th\b", head.group(1)))
+            trs = _re.findall(r"<tr>(.*?)</tr>", body.group(1), flags=_re.S)
+            self.assertGreater(len(trs), 0)
+            for tr in trs:
+                td_count = len(_re.findall(r"<td\b", tr))
+                self.assertEqual(td_count, th_count,
+                                 f"表头 {th_count} 列但数据行 {td_count} 列：{tr[:120]}")
+        # 显式样式保证表头和数据用相同对齐方式
+        self.assertIn("text-align:right", html)
+        self.assertIn("text-align:left", html)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
