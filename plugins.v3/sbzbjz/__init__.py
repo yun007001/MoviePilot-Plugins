@@ -50,7 +50,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.5"
+__version__ = "0.2.6"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -276,10 +276,13 @@ class Sbzbjz(_PluginBase):
         self._auto_bet = False
         self._dry_run = True
         self._mark_notice_read = False
+        self._run_after_save = True
 
         # ---- 站点 / 抓取 ----
         self._site_name = "hdsky"
         self._base_url = "https://hdsky.me"
+        #: 可选：用户直接粘贴的 Cookie。非空时优先于站点管理读取（保存在插件配置里）。
+        self._cookie = ""
         self._forumids: List[int] = [71]
         self._thread_pattern = parsers.DEFAULT_THREAD_PATTERN
         self._dice_pattern = parsers.DEFAULT_DICE_PATTERN
@@ -372,7 +375,11 @@ class Sbzbjz(_PluginBase):
             f"演练模式 {'是' if self._dry_run else '否'}",
         )
         # 启动后立刻在后台分批补样本；抓满后自动退出，后续轮次只做增量
-        self._start_bootstrap_if_needed()
+        started_bootstrap = self._start_bootstrap_if_needed()
+        # 「保存后运行一次」：样本已补齐（或已有样本）时立刻跑一轮，让用户点保存后
+        # 马上看到最新数据；仍在补样本的场景由 bootstrap 线程负责，避免重复起轮次。
+        if self._run_after_save and not started_bootstrap:
+            self._kick_run("save")
 
     def stop_service(self) -> None:
         """可重复安全。只置标志与断开引用，不抛异常。"""
@@ -412,9 +419,15 @@ class Sbzbjz(_PluginBase):
         self._auto_bet = _as_bool(cfg.get("auto_bet"), False)
         self._dry_run = _as_bool(cfg.get("dry_run"), True)
         self._mark_notice_read = _as_bool(cfg.get("mark_notice_read"), False)
+        self._run_after_save = _as_bool(cfg.get("run_after_save"), True)
 
         self._site_name = str(cfg.get("site_name") or "hdsky").strip() or "hdsky"
-        base_url = str(cfg.get("base_url") or "https://hdsky.me").strip()
+        # 直接粘贴的 Cookie（可选）。空则继续走站点管理读取。
+        self._cookie = str(cfg.get("cookie") or "").strip()
+        base_url = str(cfg.get("base_url") or "").strip()
+        if not base_url:
+            # 留空：优先按所选站点自动推导域名，推不出再退回默认站。
+            base_url = self._derive_base_url(self._site_name) or "https://hdsky.me"
         self._base_url = base_url.rstrip("/") or "https://hdsky.me"
 
         forumids = _split_ints(cfg.get("forumids"))
@@ -530,13 +543,68 @@ class Sbzbjz(_PluginBase):
         except Exception:
             return
 
+    def _derive_base_url(self, site_name: str) -> str:
+        """按站点名从宿主站点管理推导域名（``https://domain``），推不出返回空串。"""
+        name = str(site_name or "").strip()
+        if not name or not _HAS_SITE_HELPER or _SiteHelper is None:
+            return ""
+        site = None
+        try:
+            getter = getattr(_SiteHelper, "get_site", None)
+            if callable(getter):
+                site = getter(name)
+        except Exception:
+            site = None
+        if site is None:
+            return ""
+        for attr_name in ("domain", "url", "base_url"):
+            try:
+                value = getattr(site, attr_name, None)
+            except Exception:
+                continue
+            text = str(value or "").strip()
+            if text:
+                if not text.startswith("http"):
+                    text = "https://" + text.lstrip("/")
+                return text.rstrip("/")
+        return ""
+
+    def _site_options(self) -> List[dict]:
+        """给配置页的「站点选择」下拉提供选项（来自宿主站点管理）。"""
+        options: List[dict] = []
+        seen: set[str] = set()
+        if _HAS_SITE_HELPER and _SiteHelper is not None:
+            try:
+                lister = getattr(_SiteHelper, "get_sites", None)
+                sites = lister() if callable(lister) else []
+                for item in sites or []:
+                    name = str(getattr(item, "name", "") or "").strip()
+                    if not name or name in seen:
+                        continue
+                    seen.add(name)
+                    domain = str(
+                        getattr(item, "domain", "") or getattr(item, "url", "") or ""
+                    ).strip()
+                    title = f"{name}（{domain}）" if domain else name
+                    options.append({"title": title, "value": name})
+            except Exception as exc:
+                self._log("debug", f"读取站点列表失败：{exc}")
+        # 保证当前配的站点一定在选项里，否则下拉会显示空白
+        current = self._site_name or "hdsky"
+        if current not in seen:
+            options.insert(0, {"title": current, "value": current})
+        return options
+
     def _cookie_provider(self) -> Optional[str]:
         """从宿主站点管理里**函数式**取 Cookie。
 
-        红线：不落盘、不进配置、不写日志、不进源码。每次现取，取不到就返回
-        ``None``，由调用方降级为"只提示"。站点辅助模块的 API 在宿主各版本
-        里位置与形态都不同，所以这里逐层探测，任何一层失败都只是降级。
+        红线：不落盘、不进日志、不进源码。每次现取，取不到就返回 ``None``，
+        由调用方降级为"只提示"。若用户在配置里直接粘贴了 Cookie，则优先用它。
         """
+        explicit = str(getattr(self, "_cookie", "") or "").strip()
+        if explicit:
+            return explicit
+
         if not _HAS_SITE_HELPER or _SiteHelper is None:
             self._log("warning", "宿主未提供站点辅助模块，读不到 Cookie，自动下注不可用")
             return None
@@ -657,8 +725,9 @@ class Sbzbjz(_PluginBase):
                 component = "VSwitch"
             elif kind == "select":
                 component = "VSelect"
-                props["multiple"] = True
-                props["chips"] = True
+                if not field.get("single"):
+                    props["multiple"] = True
+                    props["chips"] = True
                 props["items"] = [
                     {"title": opt["title"], "value": opt["value"]}
                     for opt in field.get("options", [])
@@ -693,6 +762,12 @@ class Sbzbjz(_PluginBase):
             )
         except Exception:
             threshold_text = "顺子:8,豹子:35"
+        try:
+            site_options = self._site_options()
+        except Exception:
+            site_options = [
+                {"title": self._site_name or "hdsky", "value": self._site_name or "hdsky"}
+            ]
         form: List[dict] = [
             # ---- 总开关 ----
             {
@@ -701,6 +776,13 @@ class Sbzbjz(_PluginBase):
                 "type": "switch",
                 "default": self._enabled,
                 "tooltip": "关闭后不再定时抓取，也不推送任何消息",
+            },
+            {
+                "id": "run_after_save",
+                "title": "保存后运行一次",
+                "type": "switch",
+                "default": self._run_after_save,
+                "tooltip": "保存配置后立即在后台跑一轮，马上看到最新数据（样本未补齐时会自动补样本）",
             },
             {
                 "id": "notify",
@@ -740,19 +822,27 @@ class Sbzbjz(_PluginBase):
             # ---- 站点 ----
             {
                 "id": "site_name",
-                "title": "站点名称",
-                "type": "text",
+                "title": "站点（从站点管理选择）",
+                "type": "select",
+                "single": True,
                 "default": self._site_name,
-                "placeholder": "hdsky",
-                "tooltip": "必须与宿主站点管理里的名称一致，Cookie 从这里取",
+                "options": site_options,
+                "tooltip": "直接选站点管理里已登录的站点即可，Cookie 自动读取，无需再手填域名",
+            },
+            {
+                "id": "cookie",
+                "title": "Cookie（可选 · 直接粘贴）",
+                "type": "text",
+                "default": self._cookie,
+                "tooltip": "从站点管理读不到 Cookie 时才用：把浏览器里的整段 Cookie 粘进来覆盖",
             },
             {
                 "id": "base_url",
-                "title": "站点地址",
+                "title": "站点地址（可选）",
                 "type": "text",
                 "default": self._base_url,
-                "placeholder": "https://hdsky.me",
-                "tooltip": "不含结尾斜杠",
+                "placeholder": "留空自动按所选站点推导",
+                "tooltip": "一般留空即可，会自动按所选站点推导；只有特殊域名才需手填，不含结尾斜杠",
             },
             {
                 "id": "forumids",
@@ -943,7 +1033,9 @@ class Sbzbjz(_PluginBase):
             "auto_bet": self._auto_bet,
             "dry_run": self._dry_run,
             "mark_notice_read": self._mark_notice_read,
+            "run_after_save": self._run_after_save,
             "site_name": self._site_name,
+            "cookie": self._cookie,
             "base_url": self._base_url,
             "forumids": ",".join(str(i) for i in self._forumids),
             "thread_pattern": self._thread_pattern,
@@ -1021,7 +1113,8 @@ class Sbzbjz(_PluginBase):
         }
 
     def get_page(self) -> List[dict]:
-        """详情页面。
+        """详情页面：账户（用户名/魔力值）+ 今日/本周/本月/年度战绩 +
+        逐把开奖结果 + 命中统计 + 返还率对照。
 
         只展示已经落盘的事实与概率常识；`current_miss` 明确标注为
         「已经遗漏多少期」，不写成「还差多少期会出」。
@@ -1035,15 +1128,128 @@ class Sbzbjz(_PluginBase):
         try:
             summary = strategy.summarize(history, self._window)
             state = self._store.summary() if self._store is not None else {}
+            profile = self._store.profile() if self._store is not None else {}
+            periods = self._store.period_stats() if self._store is not None else {}
         except Exception as exc:
             self._log("warning", f"页面数据读取失败：{exc}")
             summary = strategy.summarize([], self._window)
-            state = {}
+            state, profile, periods = {}, {}, {}
 
-        day = state.get("day") or {}
-        totals = state.get("totals") or {}
         last = self._last_result or {}
+        esc = _html.escape
 
+        # 通用卡片样式：用 rgba，明暗主题都读得清，不写死背景色
+        card_style = (
+            "flex:1 1 150px;min-width:140px;padding:12px 14px;border-radius:12px;"
+            "background:rgba(128,128,128,.12);border:1px solid rgba(128,128,128,.22)"
+        )
+        label_style = "font-size:12px;opacity:.72;margin-bottom:4px"
+        value_style = "font-size:20px;font-weight:700;line-height:1.15"
+
+        def money_color(v: int) -> str:
+            # 中国习惯：盈利红、亏损绿、持平跟随主题色
+            if v > 0:
+                return "#e53935"
+            if v < 0:
+                return "#43a047"
+            return "inherit"
+
+        def kpi(label: str, block: dict) -> str:
+            bets = int(block.get("bets") or 0)
+            profit = int(block.get("profit") or 0)
+            wins = int(block.get("wins") or 0)
+            losses = int(block.get("losses") or 0)
+            sign = "+" if profit >= 0 else ""
+            return (
+                f'<div style="{card_style}">'
+                f'<div style="{label_style}">{esc(label)}</div>'
+                f'<div style="{value_style}">{bets}'
+                f'<span style="font-size:12px;font-weight:400;opacity:.7"> 笔</span></div>'
+                f'<div style="font-size:13px;margin-top:6px;color:{money_color(profit)}">'
+                f'盈亏 {sign}{profit} 魔力</div>'
+                f'<div style="font-size:11px;opacity:.6;margin-top:2px">赢 {wins} · 输 {losses}</div>'
+                f'</div>'
+            )
+
+        # ---- 账户卡（用户名 / 魔力值 / 状态）----
+        username = str(profile.get("username") or "").strip() or "未获取（运行一次后显示）"
+        magic_text = str(profile.get("magic_text") or "").strip()
+        if not magic_text and profile.get("magic") is not None:
+            magic_text = f"{float(profile['magic']):,.1f}"
+        if not magic_text:
+            magic_text = "未获取"
+        status_text = "运行中" if (self._store is not None and self._enabled) else "未就绪"
+        sample_now = int(len(history))
+        account_html = (
+            '<div style="display:flex;flex-wrap:wrap;gap:12px">'
+            f'<div style="{card_style}"><div style="{label_style}">Sky 用户名</div>'
+            f'<div style="{value_style}">{esc(username)}</div></div>'
+            f'<div style="{card_style}"><div style="{label_style}">当前魔力值</div>'
+            f'<div style="{value_style};color:#f0a020">{esc(magic_text)}</div></div>'
+            f'<div style="{card_style}"><div style="{label_style}">运行状态</div>'
+            f'<div style="{value_style}">{esc(status_text)}</div>'
+            f'<div style="font-size:11px;opacity:.6;margin-top:4px">'
+            f'样本 {sample_now} / {int(self._bootstrap_size)}</div></div>'
+            '</div>'
+        )
+
+        # ---- 周期 KPI（今日/本周/本月/年度）----
+        periods_html = (
+            '<div style="display:flex;flex-wrap:wrap;gap:12px">'
+            + kpi("今日", periods.get("today") or {})
+            + kpi("本周", periods.get("week") or {})
+            + kpi("本月", periods.get("month") or {})
+            + kpi("年度", periods.get("year") or {})
+            + "</div>"
+        )
+
+        # ---- 逐把开奖（骰子点数 + 顺子/豹子标签）----
+        def play_badge(play: str) -> str:
+            if play == dice.SHUNZI:
+                return (
+                    '<span style="display:inline-block;padding:0 6px;border-radius:6px;'
+                    'font-size:11px;background:rgba(33,150,243,.18);color:#2196f3">顺子</span>'
+                )
+            if play == dice.BAOZI:
+                return (
+                    '<span style="display:inline-block;padding:0 6px;border-radius:6px;'
+                    'font-size:11px;background:rgba(156,39,176,.18);color:#9c27b0">豹子</span>'
+                )
+            return (
+                '<span style="display:inline-block;padding:0 6px;border-radius:6px;'
+                'font-size:11px;background:rgba(128,128,128,.18);opacity:.8">其他</span>'
+            )
+
+        def dice_html(roll) -> str:
+            try:
+                nums = [int(x) for x in roll]
+            except Exception:
+                return esc(str(roll))
+            return "".join(
+                '<span style="display:inline-flex;align-items:center;justify-content:center;'
+                'width:26px;height:26px;margin-right:4px;border-radius:6px;'
+                f'background:rgba(128,128,128,.18);font-weight:600">{n}</span>'
+                for n in nums
+            )
+
+        rows = []
+        for rec in history[:15]:
+            roll = rec.get("roll") or []
+            play = rec.get("play") or (dice.classify(roll) if roll else dice.OTHER)
+            at = str(rec.get("at") or rec.get("time") or "")
+            rows.append(
+                '<div style="display:flex;align-items:center;gap:10px;padding:6px 0;'
+                'border-bottom:1px solid rgba(128,128,128,.15)">'
+                f'<div style="min-width:132px;font-size:12px;opacity:.75">{esc(at)}</div>'
+                f'<div>{dice_html(roll)}</div>'
+                f'<div>{play_badge(str(play))}</div>'
+                f'<div style="margin-left:auto;font-size:12px;opacity:.6">'
+                f'#{esc(str(rec.get("tid") or ""))}</div>'
+                '</div>'
+            )
+        recent_html = "".join(rows) if rows else '<div style="opacity:.7">暂无开奖记录</div>'
+
+        # ---- 命中统计表 ----
         stat_rows = ""
         for key in (dice.SHUNZI, dice.BAOZI):
             row = (summary.get("stats") or {}).get(key) or {}
@@ -1052,7 +1258,7 @@ class Sbzbjz(_PluginBase):
                 "<td>{rate:.2f}%</td><td>{theory:.2f}%</td>"
                 "<td>{cur}</td><td>{mx}</td></tr>"
             ).format(
-                name=_html.escape(str(row.get("name") or "")),
+                name=esc(str(row.get("name") or "")),
                 total=int(row.get("total") or 0),
                 hits=int(row.get("hits") or 0),
                 rate=float(row.get("rate") or 0) * 100,
@@ -1073,13 +1279,13 @@ class Sbzbjz(_PluginBase):
                 "<tr><td>{play}</td><td>{hits}</td><td>{prob}</td>"
                 "<td>{payout}</td><td>{fair}</td><td>{rr}</td><td>{edge}</td></tr>"
             ).format(
-                play=_html.escape(str(row.get("play") or "")),
-                hits=_html.escape(str(row.get("hits") or "")),
-                prob=_html.escape(str(row.get("prob") or "")),
-                payout=_html.escape(str(row.get("payout") or "")),
-                fair=_html.escape(str(row.get("fair") or "")),
-                rr=_html.escape(str(row.get("return_rate") or "")),
-                edge=_html.escape(str(row.get("house_edge") or "")),
+                play=esc(str(row.get("play") or "")),
+                hits=esc(str(row.get("hits") or "")),
+                prob=esc(str(row.get("prob") or "")),
+                payout=esc(str(row.get("payout") or "")),
+                fair=esc(str(row.get("fair") or "")),
+                rr=esc(str(row.get("return_rate") or "")),
+                edge=esc(str(row.get("house_edge") or "")),
             )
         rate_table = (
             '<table style="width:100%;border-collapse:collapse;font-size:13px">'
@@ -1088,67 +1294,23 @@ class Sbzbjz(_PluginBase):
             f"<tbody>{rate_rows}</tbody></table>"
         )
 
-        recent_items = ""
-        for rec in history[:10]:
-            roll = rec.get("roll") or []
-            recent_items += "<li>{} | {} | {}</li>".format(
-                _html.escape(str(rec.get("tid") or "")),
-                _html.escape(str(rec.get("at") or rec.get("time") or "")),
-                _html.escape(str(list(roll) if roll else rec.get("play") or "")),
-            )
-        recent_items = (
-            f"<ul style=\"font-size:13px\">{recent_items}</ul>"
-            if recent_items
-            else "<div>暂无开奖记录</div>"
-        )
-
         notice = str(last.get("notice") or self._last_error or "本轮还没有执行记录")
         elements = [
+            self._card("账户", [{"component": "VCardText", "html": account_html}]),
             self._card(
-                "运行状态",
-                [
-                    {
-                        "component": "VCardText",
-                        "html": (
-                            "<div>状态：{}</div>"
-                            "<div>最近一轮：{}</div>"
-                            "<div>结果：{}</div>"
-                            "<div>当日：{} 笔 / 投入 {} 魔力 / 盈亏 {:+d} 魔力</div>"
-                            "<div>累计：{} 笔 / 盈亏 {:+d} 魔力</div>"
-                            "<div>样本：{} / {} 条（首次补齐进度）</div>"
-                        ).format(
-                            _html.escape(
-                                "运行中" if (self._store is not None and self._enabled) else "未就绪"
-                            ),
-                            _html.escape(str(last.get("finished_at") or "尚未执行")),
-                            _html.escape(str(last.get("message") or "无")),
-                            int(day.get("bets") or 0),
-                            int(day.get("staked") or 0),
-                            int(day.get("profit") or 0),
-                            int(totals.get("bets") or 0),
-                            int(totals.get("profit") or 0),
-                            int(len(history)),
-                            int(self._bootstrap_size),
-                        ),
-                    }
-                ],
+                "战绩（今日 / 本周 / 本月 / 年度）",
+                [{"component": "VCardText", "html": periods_html}],
             ),
-            self._card(
-                "最近一轮建议",
-                [{"component": "VCardText", "text": notice}],
-            ),
+            self._card("最近一轮建议", [{"component": "VCardText", "text": notice}]),
+            self._card("逐把开奖结果", [{"component": "VCardText", "html": recent_html}]),
             self._card(
                 f"命中统计（样本 {int(summary.get('sample_size') or 0)} 期 · "
-                f"{_html.escape(str(summary.get('sample_hint') or ''))}）",
+                f"{esc(str(summary.get('sample_hint') or ''))}）",
                 [{"component": "VCardText", "html": stat_table}],
             ),
             self._card(
                 "返还率对照（这张表才是决策依据）",
                 [{"component": "VCardText", "html": rate_table}],
-            ),
-            self._card(
-                "最近开奖",
-                [{"component": "VCardText", "html": recent_items}],
             ),
             self._card(
                 "风险声明",
@@ -1305,24 +1467,76 @@ class Sbzbjz(_PluginBase):
     # 主循环
     # ======================================================================
 
-    def _start_bootstrap_if_needed(self) -> None:
-        """插件启动后后台补样本；已抓满或已有线程在跑就不重复起。"""
+    def _start_bootstrap_if_needed(self) -> bool:
+        """插件启动后后台补样本；已抓满或已有线程在跑就不重复起。
+
+        Returns:
+            True 表示本次确实启动了 bootstrap 线程。
+        """
         if not self._enabled or self._store is None:
-            return
+            return False
         try:
             if len(self._store.history()) >= int(self._bootstrap_size):
-                return
+                return False
         except Exception:
-            return
+            return False
         with self._lock:
             if self._bootstrap_thread is not None and self._bootstrap_thread.is_alive():
-                return
+                return False
             self._bootstrap_thread = threading.Thread(
                 target=self._bootstrap_worker,
                 name="sbzbjz-bootstrap",
                 daemon=True,
             )
             self._bootstrap_thread.start()
+            return True
+
+    def _kick_run(self, trigger: str = "manual") -> None:
+        """后台触发一轮，已在跑则跳过。用于「保存后运行一次」等场景。"""
+        with self._lock:
+            if self._running:
+                return
+        try:
+            threading.Thread(
+                target=self._run_round, kwargs={"trigger": trigger}, daemon=True
+            ).start()
+        except Exception as exc:
+            self._log("warning", f"触发一轮失败：{exc}")
+
+    def _refresh_profile(self, force: bool = False) -> None:
+        """抓首页用户条，缓存「用户名 / 魔力值」供详情页展示。
+
+        10 分钟内不重复抓，避免每轮都多打一次首页。抓取失败只是跳过，
+        绝不影响主流程。
+        """
+        if self._store is None or self._client is None:
+            return
+        now_mono = time.monotonic()
+        if not force and (now_mono - float(getattr(self, "_profile_at", 0.0))) < 600.0:
+            return
+        try:
+            raw = self._client.fetch_home()
+        except AuthError as exc:
+            # 用户条抓取失败不致命：真正需要鉴权的抓取在后面，会把 Cookie 问题暴露出来
+            self._log("debug", f"读取用户条鉴权失败（稍后主流程会处理）：{exc}")
+            return
+        except QuotaExceeded:
+            self._log("debug", "读取用户条时配额已用尽，跳过本次资料刷新")
+            return
+        except Exception as exc:
+            self._log("debug", f"读取用户条失败：{exc}")
+            return
+        info = parsers.extract_userbar(raw)
+        if info.get("username") or info.get("magic") is not None:
+            try:
+                self._store.set_profile(
+                    info.get("username") or "",
+                    info.get("magic"),
+                    info.get("magic_text") or "",
+                )
+                self._profile_at = now_mono
+            except Exception as exc:
+                self._log("debug", f"缓存用户条失败：{exc}")
 
     def _bootstrap_worker(self) -> None:
         """连续调用轻量轮次直到样本补齐。任一失败或无新帖即停，交给 cron。"""
@@ -1507,6 +1721,9 @@ class Sbzbjz(_PluginBase):
                 self._log("info", "跨日：当日统计已重置")
                 if self._client.daily_count:
                     self._client.reset_daily()
+
+            # 先刷新用户名/魔力值（10 分钟内不重复抓），失败只跳过
+            self._refresh_profile()
 
             ok, reason = self._store.check_risk(
                 max_bets_per_day=self._max_bets_per_day,

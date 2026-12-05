@@ -130,6 +130,24 @@ class TestParsers(unittest.TestCase):
         self.assertNotIn("12345678", masked)
         self.assertEqual(sb_client.mask_mapping({"cookie": secret})["cookie"], "***")
 
+    def test_extract_userbar(self) -> None:
+        # 实站用户条（2026-12-05 取样）：「欢迎回来，sbz ... 魔力值 [使用]: 3,877,828.4」
+        raw = (
+            '<td id="info_block">欢迎回来，'
+            '<a href="userdetails.php?id=109903" class="PowerUser"><b>sbz</b></a> '
+            '[<a href="logout.php">退出</a>] [<a href="torrents.php">收藏</a>] '
+            '<a href="mybonus.php">魔力值</a> [<a href="mybonus.php">使用</a>]: 3,877,828.4 '
+            '邀请 [<a href="invite.php?id=109903">发送</a>]: 0</td>'
+        )
+        info = parsers.extract_userbar(raw)
+        self.assertEqual(info["username"], "sbz")
+        self.assertAlmostEqual(info["magic"], 3877828.4)
+        self.assertEqual(info["magic_text"], "3,877,828.4")
+        # 空页面 / 结构不符：不猜，返回空值
+        empty = parsers.extract_userbar("")
+        self.assertEqual(empty["username"], "")
+        self.assertIsNone(empty["magic"])
+
 
 # ---------------------------------------------------------------------------
 # 存储：状态机、幂等、风控
@@ -187,6 +205,22 @@ class TestStore(unittest.TestCase):
         old = datetime(2000, 1, 1, tzinfo=store.CN_TZ)
         self.assertTrue(self.store.roll_day(old))
         self.assertEqual(self.store.day_snapshot()["bets"], 0)
+
+    def test_period_stats_and_profile(self) -> None:
+        # 下注 + 结算都进 append-only 流水；周期统计以流水为准
+        self.store.record_bet(7, dice.SHUNZI, 500)
+        self.store.record_settle(7, "win", 3900)
+        stats = self.store.period_stats()
+        # ledger 时间戳是"现在"，所以今日/年度都应包含这一笔
+        self.assertEqual(stats["today"]["bets"], 1)
+        self.assertEqual(stats["today"]["profit"], 3900)
+        self.assertEqual(stats["today"]["wins"], 1)
+        self.assertEqual(stats["year"]["bets"], 1)
+        # 账户资料缓存
+        self.store.set_profile("sbz", 3877828.4, "3,877,828.4")
+        prof = self.store.profile()
+        self.assertEqual(prof["username"], "sbz")
+        self.assertAlmostEqual(prof["magic"], 3877828.4)
 
 
 # ---------------------------------------------------------------------------
@@ -363,7 +397,7 @@ class TestPlugin(unittest.TestCase):
             for w in col["content"]
             if w["component"] == "VSelect"
         ]
-        self.assertEqual(select_models, ["plays"])
+        self.assertEqual(select_models, ["site_name", "plays"])
 
     def test_page_and_api(self) -> None:
         elements = self.plugin.get_page()

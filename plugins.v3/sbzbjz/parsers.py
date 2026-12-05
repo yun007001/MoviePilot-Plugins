@@ -320,6 +320,58 @@ def extract_roll(
 
 
 # ---------------------------------------------------------------------------
+# 抽取：用户条（用户名 / 魔力值）
+# ---------------------------------------------------------------------------
+
+#: 用户名：用户条里紧跟在「欢迎回来」后面的第一个 userdetails 链接。
+#: 实站（2026-12-05 取样）形如：
+#:   ``欢迎回来，<a href="userdetails.php?id=109903" ...>sbz</a> [退出] ...``
+_USERNAME_ANCHOR_RE = re.compile(
+    r"欢迎回来[，,]?\s*(?:\[\s*)?<a[^>]*userdetails\.php\?id=\d+[^>]*>"
+    r"(?:<b>)?\s*([^<]+?)\s*</",
+    re.IGNORECASE,
+)
+#: 兜底：页面里第一个 userdetails 链接的文字（列表页第一处通常就是自己）。
+_USERNAME_ANY_RE = re.compile(
+    r"userdetails\.php\?id=\d+[\"'][^>]*>(?:<b>)?\s*([^<]+?)\s*</",
+    re.IGNORECASE,
+)
+#: 魔力值：``魔力值 [使用]: 3,877,828.4`` / ``魔力值: [使用]: 3,877,828.4``
+#: 标签与数字之间可能夹着 ``[使用]`` 这种链接，用「非数字字符」吞掉再取数字。
+_MAGIC_RE = re.compile(r"魔力值[^0-9]{0,40}?([0-9][0-9,，]*\.?[0-9]*)")
+
+
+def extract_userbar(raw: str) -> dict:
+    """从 HDSky 首页/板块页用户条解析「用户名」与「魔力值」。
+
+    Returns:
+        ``{"username": str, "magic": float | None, "magic_text": str}``。
+        解析不到的字段为空串 / ``None``——**不猜**。
+
+    说明：用户名取「欢迎回来」之后的第一个 ``userdetails.php`` 链接；
+    魔力值取「魔力值」标签后、下一个数字（支持千分位逗号与小数）。
+    """
+    result: dict = {"username": "", "magic": None, "magic_text": ""}
+    if not raw:
+        return result
+
+    match = _USERNAME_ANCHOR_RE.search(raw) or _USERNAME_ANY_RE.search(raw)
+    if match:
+        result["username"] = html.unescape(match.group(1)).strip()
+
+    text = clean(raw)
+    magic_match = _MAGIC_RE.search(text)
+    if magic_match:
+        raw_num = magic_match.group(1).replace(",", "").replace("，", "")
+        result["magic_text"] = magic_match.group(1).strip()
+        try:
+            result["magic"] = float(raw_num)
+        except ValueError:
+            result["magic"] = None
+    return result
+
+
+# ---------------------------------------------------------------------------
 # 抽取：结算盈亏
 # ---------------------------------------------------------------------------
 

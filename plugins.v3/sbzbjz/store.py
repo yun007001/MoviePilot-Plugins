@@ -39,6 +39,10 @@ MAX_HISTORY = 800
 #: 保留的帖子状态条数（防止 state.json 无限膨胀）
 MAX_THREADS = 600
 
+#: 下注/结算流水保留条数。流水是「今日/本周/本月/年度」战绩的唯一可靠来源
+#: （threads 会被裁剪、day 只存当天），按每天几十笔算，5000 条足够追溯一年。
+MAX_LEDGER = 5000
+
 #: 帖子状态机。只能单向推进，不可回退。
 ST_SEEN = "seen"          # 列表页发现了 tid，尚未抓详情
 ST_PARSED = "parsed"      # 详情页已解析出点数
@@ -84,6 +88,8 @@ def default_state() -> dict[str, Any]:
         "totals": {"bets": 0, "staked": 0, "wins": 0, "losses": 0, "profit": 0},
         "threads": {},
         "history": [],
+        "ledger": [],
+        "profile": {},
         "parse_failures": 0,
         "consecutive_failures": 0,
         "last_error": "",
@@ -155,6 +161,10 @@ class Store:
             state["threads"] = {}
         if not isinstance(state.get("history"), list):
             state["history"] = []
+        if not isinstance(state.get("ledger"), list):
+            state["ledger"] = []
+        if not isinstance(state.get("profile"), dict):
+            state["profile"] = {}
         state["version"] = STATE_VERSION
         return state
 
@@ -327,6 +337,7 @@ class Store:
             totals = self._state["totals"]
             totals["bets"] += 1
             totals["staked"] += int(amount)
+            self._append_ledger({"kind": "bet", "tid": int(tid), "play": play, "amount": int(amount)})
             self.upsert_thread(
                 tid, status=ST_SUBMITTED, play=play, bet=int(amount), bet_at=_now_iso()
             )
@@ -344,6 +355,9 @@ class Store:
                 totals["losses"] += 1
             day["profit"] += int(amount)
             totals["profit"] += int(amount)
+            self._append_ledger(
+                {"kind": "settle", "tid": int(tid), "result": result, "amount": int(amount)}
+            )
             self.upsert_thread(
                 tid,
                 status=ST_SETTLED,
@@ -351,6 +365,18 @@ class Store:
                 settle_amount=int(amount),
                 settled_at=_now_iso(),
             )
+
+    def _append_ledger(self, entry: dict[str, Any]) -> None:
+        """追加一条下注/结算流水（调用方必须已持有锁）。
+
+        流水是周期战绩（今日/本周/本月/年度）的唯一可靠来源：``threads`` 会被
+        :meth:`_trim_threads` 裁剪、``day`` 只存当天，都不能用于跨周期统计。
+        """
+        item = {"ts": _now_iso()}
+        item.update(entry)
+        self._state["ledger"].append(item)
+        if len(self._state["ledger"]) > MAX_LEDGER:
+            del self._state["ledger"][: len(self._state["ledger"]) - MAX_LEDGER]
 
     def halt_day(self, reason: str) -> None:
         """当日停止。次日 ``roll_day`` 时自动恢复。"""
@@ -425,6 +451,78 @@ class Store:
     def touch_run(self) -> None:
         with self._lock:
             self._state["last_run_at"] = _now_iso()
+
+    # -- 账户资料（用户名 / 魔力值）------------------------------------------
+
+    def set_profile(self, username: str = "", magic: float | None = None, magic_text: str = "") -> None:
+        """缓存最近一次抓到的用户名与魔力值（页面展示用，避免每次渲染都发请求）。"""
+        with self._lock:
+            self._state["profile"] = {
+                "username": str(username or ""),
+                "magic": magic,
+                "magic_text": str(magic_text or ""),
+                "updated_at": _now_iso(),
+            }
+
+    def profile(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._state.get("profile") or {})
+
+    # -- 周期战绩 -----------------------------------------------------------
+
+    @staticmethod
+    def _parse_ts(value: str) -> datetime | None:
+        if not value:
+            return None
+        try:
+            dt = datetime.fromisoformat(str(value))
+        except (ValueError, TypeError):
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=CN_TZ)
+        return dt
+
+    def period_stats(self, now: datetime | None = None) -> dict[str, Any]:
+        """按 今日 / 本周(周一起) / 本月 / 年度 汇总下注数与盈亏。
+
+        数据来自 append-only 的 ``ledger``：``bet`` 计下注笔数与投入，
+        ``settle`` 计已结算盈亏与输赢笔数。跨周期统计只信流水，
+        不受 ``threads`` 裁剪影响。
+        """
+        moment = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
+        day0 = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+        starts = {
+            "today": day0,
+            "week": day0 - timedelta(days=day0.weekday()),
+            "month": day0.replace(day=1),
+            "year": day0.replace(month=1, day=1),
+        }
+        buckets: dict[str, dict[str, int]] = {
+            key: {"bets": 0, "staked": 0, "wins": 0, "losses": 0, "profit": 0}
+            for key in starts
+        }
+        with self._lock:
+            ledger = list(self._state.get("ledger") or [])
+        for entry in ledger:
+            ts = self._parse_ts(entry.get("ts") or "")
+            if ts is None:
+                continue
+            kind = entry.get("kind")
+            amount = int(entry.get("amount") or 0)
+            for key, start in starts.items():
+                if ts < start:
+                    continue
+                bucket = buckets[key]
+                if kind == "bet":
+                    bucket["bets"] += 1
+                    bucket["staked"] += amount
+                elif kind == "settle":
+                    bucket["profit"] += amount
+                    if entry.get("result") == "win":
+                        bucket["wins"] += 1
+                    else:
+                        bucket["losses"] += 1
+        return buckets
 
 
 __all__ = [

@@ -498,6 +498,13 @@ class SkyClient:
             params={"action": "viewforum", "forumid": int(forumid), "page": max(1, int(page))},
         )
 
+    def fetch_home(self, *, path: str = "index.php") -> str:
+        """抓首页（或任意页）的原始 HTML，仅用于解析用户条里的用户名/魔力值。
+
+        板块列表页同样带用户条，所以即使首页不可用，也能用列表页兜底解析。
+        """
+        return self.get(path, referer=f"{self.base_url}/")
+
     def fetch_thread(
         self,
         tid: int,
