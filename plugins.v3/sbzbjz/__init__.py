@@ -26,6 +26,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import random
+import re
 import threading
 import time
 import traceback
@@ -42,6 +43,8 @@ from .client import (
     find_formhash,
     formhash_hint,
     mask,
+    page_probe_hint,
+    reply_result,
 )
 from .store import (
     ST_FAILED,
@@ -52,7 +55,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.16"
+__version__ = "0.2.17"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -541,6 +544,9 @@ class Sbzbjz(_PluginBase):
         self._last_error = ""
         # 线程内临时缓存的 formhash：只存内存，stop_service 时清空
         self._formhash_cache: Dict[int, str] = {}
+        # 页面探针只打一次：把站点页面上「下注表单长什么样」记进日志，
+        # 便于下次换站点模板时不必再瞎猜（零额外请求，复用已抓到的列表页）。
+        self._page_probe_done = False
         # 样本补齐时缓存的待解析 tid 队列：翻页发现一次，跨轮次慢慢啃，
         # 避免每轮都重翻 20 页列表被限速拖到“一辈子凑不齐 250 条”。
         self._tids_backlog: List[int] = []
@@ -625,6 +631,7 @@ class Sbzbjz(_PluginBase):
             self._tids_backlog = []
         try:
             self._formhash_cache.clear()
+            self._page_probe_done = False
         except Exception:
             pass
 
@@ -1858,13 +1865,20 @@ class Sbzbjz(_PluginBase):
     def _ensure_formhash(self, tid: int, client=None) -> str:
         """拿到本次回帖可用的 ``formhash``；实在拿不到返回空串。
 
-        查找顺序：内存缓存 → 帖子详情页 → 首页/控制面板兜底。
+        查找顺序：内存缓存 → **回复表单页**（``?action=reply``）→ 帖子详情页 →
+        首页/控制面板兜底。
 
-        为什么要兜底：站点把骰子回复区做成了 AJAX 面板，帖子页 HTML 里
-        未必带 ``<input name="formhash">``；而 NexusPHP 的 formhash 是按
-        用户 secret 算的，**任何已登录页面上的值都一样**，所以换个页面
-        取回来照样能过校验。不这么做，就会出现「目标帖找到了、Cookie 也
-        正常，却每轮都卡在 formhash」——2026-12-05 的日志正是这样。
+        为什么把回复表单页放第一位：NexusPHP 只在**真正带表单**的页面上渲染
+        ``formhash``。2026-12-05 在实站日志里连了十几轮：
+
+            帖子 86293 取不到 formhash｜帖子页 页面长度 41804，全文一次都没
+            出现 formhash 字样；index.php 页面长度 53144，全文一次都没出现
+            formhash 字样；usercp.php 页面长度 19076，全文一次都没出现
+
+        —— 列表页、帖子页、首页、控制面板全都不带令牌（站点关了快捷回复框），
+        所以「换几个页面碰运气」的思路本身就不成立，必须直接抓回复表单页。
+        formhash 按用户 secret 计算，**同一会话内任取一处即可**，所以从
+        回复页拿到之后照样能过帖子页的校验。
         """
         key = int(tid)
         cached = self._formhash_cache.get(key) or self._formhash_cache.get(0)
@@ -1875,34 +1889,31 @@ class Sbzbjz(_PluginBase):
             return ""
 
         hints: List[str] = []
-        try:
-            raw = client.fetch_thread(key, forumid=self._forumids[0])
-            found = find_formhash(raw)
-            if found:
-                self._formhash_cache[key] = found
-                self._formhash_cache[0] = found
-                return found
-            hints.append("帖子页 " + formhash_hint(raw))
-        except (AuthError, QuotaExceeded):
-            raise
-        except Exception as exc:
-            hints.append(f"帖子页抓取失败：{exc}")
-
+        attempts: List[tuple[str, Callable[[], str]]] = [
+            ("回复页", lambda: client.fetch_reply_page(key, forumid=self._forumids[0])),
+            ("帖子页", lambda: client.fetch_thread(key, forumid=self._forumids[0])),
+        ]
         for path in FORMHASH_FALLBACK_PATHS:
+            attempts.append((path, lambda p=path: client.fetch_home(path=p)))
+
+        for label, fetch in attempts:
+            if self._stop_event.is_set():
+                return ""
             try:
-                page = client.fetch_home(path=path)
+                page = fetch()
             except (AuthError, QuotaExceeded):
                 raise
             except Exception as exc:
-                hints.append(f"{path} 抓取失败：{exc}")
+                hints.append(f"{label} 抓取失败：{exc}")
                 continue
             found = find_formhash(page)
             if found:
                 self._formhash_cache[key] = found
                 self._formhash_cache[0] = found
-                self._log("info", f"帖子 {key} 页面没有表单，已从 {path} 取到 formhash")
+                if label != "回复页":
+                    self._log("info", f"帖子 {key} 的 formhash 取自 {label}")
                 return found
-            hints.append(f"{path} " + formhash_hint(page))
+            hints.append(f"{label} " + formhash_hint(page))
 
         # 这条日志要能一眼区分「页面里压根没这个词」和「有但认不出来」，
         # 否则下一轮还是只能靠猜。
@@ -1986,6 +1997,15 @@ class Sbzbjz(_PluginBase):
                 except Exception as exc:
                     self._log("warning", f"板块 {forumid} 第 {page} 页抓取失败：{exc}")
                     break
+                if not self._page_probe_done:
+                    # 每个进程只打一次，且**复用这一页**、不额外请求：
+                    # 把「列表页到底有没有表单/令牌/下注按钮」写进日志一次，
+                    # 下次站点改模板时不必再从零猜起。
+                    self._page_probe_done = True
+                    self._log(
+                        "info",
+                        f"[站点探针] 板块 {forumid} 列表页｜" + page_probe_hint(raw),
+                    )
                 try:
                     # 只认标题含「本轮开奖」的骰子帖，过滤掉置顶公告/失物认领/
                     # 喜报分享等非骰子帖和 ?topicid=X&page=N 分页链接，
@@ -2266,26 +2286,40 @@ class Sbzbjz(_PluginBase):
                     else:
                         formhash = self._ensure_formhash(target, client)
                         if not formhash:
-                            # _ensure_formhash 已经把「为什么取不到」写进日志了，
-                            # 这里只补一句结论，不再重复诊断细节。
-                            self._log("warning", f"帖子 {target} 无可用 formhash，本轮跳过下注")
-                        else:
-                            ok2, reason2 = store.check_risk(
-                                max_bets_per_day=self._max_bets_per_day,
-                                max_stake_per_day=self._max_stake_per_day,
-                                stop_loss=self._stop_loss,
-                                take_profit=self._take_profit,
-                                max_requests_per_day=self._max_requests_per_day,
+                            # 拿不到令牌也**照发一次**：站点到底是「不校验令牌」
+                            # 还是「校验但页面不给」，只有真发一次能区分。失败
+                            # 时下面会把站点原话记进日志，下一轮按证据改，不再猜。
+                            self._log(
+                                "info",
+                                f"帖子 {target} 没拿到 formhash，仍按空令牌尝试回帖",
                             )
-                            if not ok2:
-                                self._log("warning", f"下注前风控拦截：{reason2}")
-                            else:
-                                client.reply_bet(
-                                    target,
-                                    str(result.get("bet_text") or ""),
-                                    formhash,
-                                    forumid=self._forumids[0],
+                        ok2, reason2 = store.check_risk(
+                            max_bets_per_day=self._max_bets_per_day,
+                            max_stake_per_day=self._max_stake_per_day,
+                            stop_loss=self._stop_loss,
+                            take_profit=self._take_profit,
+                            max_requests_per_day=self._max_requests_per_day,
+                        )
+                        if not ok2:
+                            self._log("warning", f"下注前风控拦截：{reason2}")
+                        else:
+                            bet_text = str(result.get("bet_text") or "")
+                            resp = client.reply_bet(
+                                target,
+                                bet_text,
+                                formhash,
+                                forumid=self._forumids[0],
+                            )
+                            sent, verdict = reply_result(resp, bet_text)
+                            if not sent:
+                                # **绝不**把被拒的回帖记成已下注：记了就会让
+                                # 面板盈亏和站点真实流水对不上。
+                                self._log(
+                                    "warning",
+                                    f"帖子 {target} 回帖未被接受：{verdict}",
                                 )
+                                store.record_error(f"回帖被拒 tid={target}：{verdict}")
+                            else:
                                 # 回帖成功之后才记账，失败绝不记成已下注
                                 store.record_bet(
                                     target,
@@ -2298,6 +2332,11 @@ class Sbzbjz(_PluginBase):
                                         "play": result.get("play"),
                                         "amount": result.get("amount"),
                                     }
+                                )
+                                self._log(
+                                    "info",
+                                    f"已回帖下注：帖子 {target}，{bet_text}，"
+                                    f"formhash {'有' if formhash else '空'}（{verdict}）",
                                 )
                                 if self._mark_notice_read:
                                     self._mark_read_best_effort(formhash, store=store, client=client)

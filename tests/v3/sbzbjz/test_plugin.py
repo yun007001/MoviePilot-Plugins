@@ -157,6 +157,39 @@ class TestParsers(unittest.TestCase):
         self.assertIn("出现", present)
         self.assertIn("formhash", present)
 
+    def test_reply_result_distinguishes_reject_from_success(self) -> None:
+        """回帖响应必须判成「成功/被拒」——200 不代表下注成功。"""
+        # 成功的返回页：新回复正文会原样出现在页面里
+        ok, detail = sb_client.reply_result("...<div>豹子 500</div>...", "豹子 500")
+        self.assertTrue(ok, detail)
+        self.assertIn("正文", detail)
+        # 令牌/权限类错误页：必须判成失败，并把站点原话带进日志
+        for page in (
+            '<td class="text">您的操作来路不明或 formhash 不正确。</td>',
+            '<td class="text">对不起，您两次发表间隔少于 15 秒。</td>',
+            '<td class="text">帖子已被锁定，无法回复。</td>',
+        ):
+            ok, detail = sb_client.reply_result(page, "豹子 500")
+            self.assertFalse(ok, page)
+            self.assertIn("站点拒绝", detail)
+        # 空响应同样不能当成成功
+        ok, _detail = sb_client.reply_result("", "豹子 500")
+        self.assertFalse(ok)
+
+    def test_page_probe_reports_forms_and_keywords(self) -> None:
+        """探针一行说清页面结构，供排查「站点把下注做成了按钮面板」。"""
+        html = (
+            '<script src="js/dice-panel.js"></script>'
+            '<form action="forums.php?action=reply" method="post">'
+            '<input type="hidden" name="formhash" value="a1b2c3d4" /></form>'
+            '<button title="下注豹子">豹</button>'
+        )
+        hint = sb_client.page_probe_hint(html)
+        self.assertIn("长度", hint)
+        self.assertIn("表单", hint)
+        self.assertIn("dice-panel.js", hint)
+        self.assertIn("下注", hint)
+
     def test_mask_never_leaks(self) -> None:
         secret = "abcdefghijklmnopqrstuvwxyz"
         masked = sb_client.mask(f"Cookie: {secret}; formhash=12345678")
@@ -371,6 +404,12 @@ class _FakeClient:
         # 首页/控制面板上的 formhash（NexusPHP 同一会话下与帖子页同值）。
         self.home_formhash = "cafe1234beef"
         self.home_calls: list[str] = []
+        # 回复表单页（?action=reply）上的 formhash。默认留空＝模拟「这一页也
+        # 不带令牌」的最坏情况，需要时由用例显式赋值。
+        self.reply_formhash = ""
+        self.reply_page_calls: list[int] = []
+        # 回帖响应正文。默认 success；赋成错误页就能验证「被拒不许记账」。
+        self.reply_response = "<xml>ok</xml>"
         # 分类计数：daily_count 里还混着账户刷新等请求，断言时不好用。
         self.list_pages: list[int] = []
         self.thread_tids: list[int] = []
@@ -399,6 +438,17 @@ class _FakeClient:
             return f"本轮开奖时间: {self.pending_draw}{formhash}"
         return f"本轮开奖时间: 2026-12-05 06:41:15 【 大 2,3,4 】{formhash}"
 
+    def fetch_reply_page(self, tid: int, **_kwargs: object) -> str:
+        """回复表单页：NexusPHP 只有这一页真正渲染 formhash。"""
+        self.daily_count += 1
+        self.reply_page_calls.append(tid)
+        token = (
+            f'<input type="hidden" name="formhash" value="{self.reply_formhash}" />'
+            if self.reply_formhash
+            else ""
+        )
+        return f'<form action="forums.php?action=reply" method="post">{token}<textarea name="body"></textarea></form>'
+
     def fetch_home(self, path: str = "index.php", **_kwargs: object) -> str:
         self.daily_count += 1
         self.home_calls.append(path)
@@ -410,7 +460,7 @@ class _FakeClient:
     def reply_bet(self, tid: int, message: str, formhash: str, **_kwargs: object) -> str:
         self.daily_count += 1
         self.replies.append((tid, message, formhash))
-        return "<xml>ok</xml>"
+        return self.reply_response
 
     def mark_notice_read(self, **_kwargs: object) -> str:
         self.daily_count += 1
@@ -567,6 +617,77 @@ class TestPlugin(unittest.TestCase):
         self.assertEqual(tid, 888)
         self.assertEqual(formhash, self.client.home_formhash)
         self.assertIn("index.php", self.client.home_calls)
+
+    def test_formhash_comes_from_reply_page_first(self) -> None:
+        """回归：实站帖子页 / index.php / usercp.php 全都不含 formhash。
+
+        2026-12-05 的日志三页都是「全文一次都没出现 formhash 字样」，
+        说明站点只在**回复表单页**（``?action=reply``）渲染令牌。
+        这里把三处都置空、只给回复页一个令牌，验证插件会去那一页取。
+        """
+        self.plugin._cookie = "cdb_sid=test123"
+        self.plugin._miss_threshold = {dice.SHUNZI: 0, dice.BAOZI: 0}
+        self.plugin._min_sample = 1
+        self.plugin._min_bet = 500
+        self.plugin._max_bet = 500
+        self.client.pending_tid = 888
+        self.client.thread_has_formhash = False
+        self.client.home_formhash = ""
+        self.client.reply_formhash = "beef1234cafe"
+
+        out = self.plugin._run_round("test")
+
+        self.assertTrue(out["ok"], out["message"])
+        self.assertEqual(len(self.client.replies), 1)
+        tid, _message, formhash = self.client.replies[0]
+        self.assertEqual(tid, 888)
+        self.assertEqual(formhash, "beef1234cafe", "必须用回复表单页上的令牌")
+        self.assertIn(888, self.client.reply_page_calls)
+        # 回复页命中就不要再跑后面的兜底链（index.php 那一次是账户资料刷新，不算）
+        self.assertNotIn("usercp.php", self.client.home_calls)
+
+    def test_bet_attempted_even_without_any_formhash(self) -> None:
+        """一处令牌都拿不到时也必须真发一次，而不是静默跳过下注。
+
+        只有真发出去，站点才会回「来路不明 / formhash 不正确」这类原话；
+        本地静默跳过则永远不知道是「站点不校验令牌」还是「页面不给令牌」。
+        """
+        self.plugin._cookie = "cdb_sid=test123"
+        self.plugin._miss_threshold = {dice.SHUNZI: 0, dice.BAOZI: 0}
+        self.plugin._min_sample = 1
+        self.plugin._min_bet = 500
+        self.plugin._max_bet = 500
+        self.client.pending_tid = 888
+        self.client.thread_has_formhash = False
+        self.client.home_formhash = ""
+        self.client.reply_formhash = ""
+
+        out = self.plugin._run_round("test")
+
+        self.assertTrue(out["ok"], out["message"])
+        self.assertEqual(len(self.client.replies), 1, "空令牌也要发一次")
+        self.assertEqual(self.client.replies[0][2], "")
+        self.assertEqual(len(out["bets"]), 1)
+
+    def test_rejected_reply_is_never_booked_as_bet(self) -> None:
+        """站点回一张红字错误页（HTTP 200）时，绝不能记成「已下注」。"""
+        self.plugin._cookie = "cdb_sid=test123"
+        self.plugin._miss_threshold = {dice.SHUNZI: 0, dice.BAOZI: 0}
+        self.plugin._min_sample = 1
+        self.plugin._min_bet = 500
+        self.plugin._max_bet = 500
+        self.client.pending_tid = 888
+        self.client.reply_response = (
+            '<td class="text"><b>对不起</b><br />您的操作来路不明或 formhash 不正确。</td>'
+        )
+
+        out = self.plugin._run_round("test")
+
+        self.assertTrue(out["ok"], out["message"])
+        self.assertEqual(len(self.client.replies), 1, "该发的请求还是发出了")
+        self.assertEqual(out["bets"], [], "被拒的回帖不能算已下注")
+        self.assertEqual(self.store.day_snapshot()["bets"], 0)
+        self.assertIn("回帖被拒", self.store.summary()["last_error"])
 
     def test_bootstrap_then_incremental(self) -> None:
         """首轮补齐中；样本达标后只翻列表页，不再重复抓老帖详情。"""

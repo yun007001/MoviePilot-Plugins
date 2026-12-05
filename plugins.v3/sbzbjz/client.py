@@ -535,6 +535,34 @@ class SkyClient:
             ),
         )
 
+    def fetch_reply_page(
+        self,
+        tid: int,
+        *,
+        forumid: int = 71,
+        path: str = "forums.php",
+    ) -> str:
+        """抓**回复表单页**（``?action=reply``）。
+
+        为什么单独要这一页：2026-12-05 的实测结论是 HDSky 的帖子列表页、
+        帖子详情页、``index.php``、``usercp.php`` 的 HTML 里**一次都不出现**
+        ``formhash`` 字样（日志里连续十几轮都是「全文一次都没出现」）。
+        NexusPHP 把 ``formhash`` 只渲染在真正带表单的页面上，而本站在
+        帖子页关掉了快捷回复框，所以令牌只能从 ``?action=reply`` 这一页拿。
+        """
+        return self.get(
+            path,
+            params={
+                "action": "reply",
+                "forumid": int(forumid),
+                "topicid": int(tid),
+            },
+            referer=(
+                f"{self.base_url}/forums.php?action=viewtopic"
+                f"&forumid={int(forumid)}&topicid={int(tid)}"
+            ),
+        )
+
     def reply_bet(
         self,
         tid: int,
@@ -558,21 +586,28 @@ class SkyClient:
         Returns:
             响应正文。
         """
+        token = (formhash or "").strip()
         payload: dict[str, Any] = {
-            "formhash": formhash,
             "body": message,
             "subject": "",
         }
+        # 空令牌照样发：先让站点自己回一句「为什么不行」，比在本地静默跳过
+        # 有用得多——「页面里没有令牌」和「站点其实不校验令牌」是两种站点，
+        # 只有真发一次才分得清。
+        if token:
+            payload["formhash"] = token
         if extra:
             payload.update(extra)
+        params: dict[str, Any] = {
+            "action": "reply",
+            "forumid": int(forumid),
+            "topicid": int(tid),
+        }
+        if token:
+            params["formhash"] = token
         return self.post(
             path,
-            params={
-                "action": "reply",
-                "forumid": int(forumid),
-                "topicid": int(tid),
-                "formhash": formhash,
-            },
+            params=params,
             data=payload,
             referer=(
                 f"{self.base_url}/forums.php?action=viewtopic"
@@ -673,6 +708,78 @@ def formhash_hint(html: str) -> str:
     return f"页面长度 {len(html)}，formhash 出现 {hits} 次，首处上下文：…{snippet}…"
 
 
+# -- 回帖结果判定 -----------------------------------------------------------
+
+#: 站点**明确拒绝**回帖时返回的错误页固定措辞（NexusPHP ``take_reply``）。
+#: 只列足够专一的词：像「登录」「错误」这种满页都有的词会把成功页也判成失败。
+REPLY_REJECT_MARKERS: tuple[str, ...] = (
+    "来路不明",
+    "formhash",
+    "两次发表",
+    "灌水",
+    "禁止回复",
+    "帖子已被锁定",
+    "无法回复",
+    "没有权限",
+    "权限不足",
+    "登录后才能",
+    "对不起，您",
+)
+
+
+def reply_result(text: str, message: str = "") -> tuple[bool, str]:
+    """判一次回帖到底成没成，返回 ``(是否成功, 给日志的一句话)``。
+
+    为什么要判：``urllib`` 拿到 200 不代表下注成功——令牌过期、帖子被锁、
+    两次发表间隔太短，站点都回 200 + 一张红字错误页。不判就会把失败
+    **记成已下注**，账面盈亏从此和站点真实流水对不上。
+    """
+    if not text:
+        return False, "站点返回空响应"
+    for marker in REPLY_REJECT_MARKERS:
+        if marker in text:
+            pos = text.find(marker)
+            snippet = re.sub(r"\s+", " ", text[max(0, pos - 80): pos + 120])
+            return False, f"站点拒绝（命中「{marker}」）：…{snippet}…"
+    if message and message.strip() and message.strip() in text:
+        return True, "返回页里已出现本次回复正文"
+    return True, "站点未返回错误页"
+
+
+# -- 页面探针 ---------------------------------------------------------------
+
+
+def page_probe_hint(html: str, *, keyword: str = "下注", limit: int = 220) -> str:
+    """一条日志说清「这一页到底有什么可用的东西」。
+
+    用途：站点把下注做成按钮面板（``下注大/小/顺子/豹子``）时，光看
+    「有没有 formhash」不足以判断该往哪个接口提交。这条把同时有用的几件事
+    挤进一行：长度、令牌、``<form>`` 的 action、外部脚本、关键词出现次数、
+    以及关键词首处上下文。全部基于**已经抓到的页面**，不额外发请求。
+    """
+    if not html:
+        return "响应为空"
+    parts: list[str] = [f"长度 {len(html)}", formhash_hint(html)]
+    forms = re.findall(r"<form[^>]{0,200}?>", html, re.I)
+    if forms:
+        parts.append("表单 " + " ‖ ".join(re.sub(r"\s+", " ", f) for f in forms[:3]))
+    scripts = re.findall(r"<script[^>]*\bsrc\s*=\s*[\"']([^\"']+)[\"']", html, re.I)
+    if scripts:
+        parts.append("脚本 " + " ".join(scripts[:4]))
+    counts = []
+    for word in (keyword, "bet", "ajax", "topicid="):
+        hit = html.count(word)
+        if hit:
+            counts.append(f"「{word}」×{hit}")
+    if counts:
+        parts.append(" ".join(counts))
+    pos = html.find(keyword)
+    if pos >= 0:
+        snippet = re.sub(r"\s+", " ", html[max(0, pos - limit // 2): pos + limit])
+        parts.append(f"「{keyword}」处…{snippet}…")
+    return "；".join(parts)
+
+
 __all__ = [
     "AuthError",
     "DEFAULT_BASE_URL",
@@ -685,9 +792,11 @@ __all__ = [
     "find_formhash",
     "formhash_hint",
     "NetworkError",
+    "page_probe_hint",
     "QuotaExceeded",
     "Response",
     "ResponseError",
+    "reply_result",
     "SkyClient",
     "Throttle",
     "find_formhash",
