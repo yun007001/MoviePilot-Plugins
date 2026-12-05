@@ -52,7 +52,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.7"
+__version__ = "0.2.8"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -130,6 +130,17 @@ DEFAULT_MAX_THREADS_PER_ROUND = 20
 #: 单日请求上限默认值。20 秒一次、一天 12 小时也就两千出头。
 DEFAULT_MAX_REQUESTS_PER_DAY = 1200
 
+#: 开奖并非严格落在整点/半点，而是在其前后十几分钟内浮动
+#: （实测 08:32 / 16:51 / 17:24 / 18:40 / 02:33 / 06:52）。
+#: 因此调度用「每 N 分钟唤醒 + 只在上两个时刻附近真正抓取」，
+#: 取代原先写死的 ``*/30 * * * *``——后者会在 08:30 去抓 08:32 才开的奖。
+DEFAULT_POLL_MINUTES = 5
+DEFAULT_DRAW_WINDOW = 12
+#: 老版本存下来的默认值，视作「未自定义」，自动迁移到窗口调度。
+LEGACY_CRON = "*/30 * * * *"
+#: 整点/半点两个锚点，窗口围绕它们展开。
+DRAW_MARKS = (0, 30)
+
 #: 首次启动要落盘的历史样本量。抓满后后续轮次只追加新增开奖，
 #: 不再重复扫历史帖；按单轮 20 条算，分批跨轮补齐，不会一轮卡住。
 DEFAULT_BOOTSTRAP_SIZE = 250
@@ -204,6 +215,45 @@ def _split_ints(value: Any) -> List[int]:
         if num > 0 and num not in out:
             out.append(num)
     return out
+
+
+def _draw_minutes(poll: int, window: int) -> List[int]:
+    """生成本小时内的抓取分钟列表（0-59，升序、去重）。
+
+    用**全局分钟网格** ``0, poll, 2*poll, ...`` 再按窗口过滤，而不是围绕
+    每个锚点各自展开——后者会产生相位断档（poll=5/window=12 时 43 分
+    丢失，18:40 的开奖要等到 18:48 才抓）。网格保证任意窗口内的开奖
+    最多等 ``poll`` 分钟就有一轮抓取。
+
+    ``window`` 最大 15：15 时两个窗口相接，等价于全天轮询。
+    """
+    step = max(1, int(poll or DEFAULT_POLL_MINUTES))
+    span = max(0, min(15, int(window or 0)))
+    if span == 0:
+        return sorted({mark % 60 for mark in DRAW_MARKS if mark % step == 0})
+    return [
+        minute
+        for minute in range(0, 60, step)
+        if any(min((minute - mark) % 60, (mark - minute) % 60) <= span
+               for mark in DRAW_MARKS)
+    ]
+
+
+def _in_draw_window(moment: Optional[datetime] = None, *,
+                    window: int = DEFAULT_DRAW_WINDOW) -> bool:
+    """当前时刻到最近整点/半点的环形距离是否在窗口内。
+
+    cron 回调里的第二道闸门：trigger 只按分钟表唤醒，这里判的是**连续窗口**，
+    所以宿主调度即便有几十秒漂移、或用户自定义 cron 到了窗口内的任意分钟，
+    都不会误杀，也不会在空档期白白请求站点。
+    """
+    now = moment or _now()
+    span = max(0, min(15, int(window or 0)))
+    minute = now.minute % 60
+    return any(
+        min((minute - mark) % 60, (mark - minute) % 60) <= span
+        for mark in DRAW_MARKS
+    )
 
 
 try:
@@ -451,7 +501,10 @@ class Sbzbjz(_PluginBase):
         self._take_profit = 0
 
         # ---- 调度 ----
-        self._cron = "*/30 * * * *"
+        self._poll_minutes = DEFAULT_POLL_MINUTES
+        self._draw_window = DEFAULT_DRAW_WINDOW
+        # 非空时完全按用户自定义 cron 执行；空则用上面的窗口调度。
+        self._cron = ""
 
         # ---- 运行时对象（init_plugin 里建，stop_service 里释放） ----
         self._store: Optional[Store] = None
@@ -653,8 +706,19 @@ class Sbzbjz(_PluginBase):
         self._stop_loss = _as_int(cfg.get("stop_loss"), 0, minimum=0)
         self._take_profit = _as_int(cfg.get("take_profit"), 0, minimum=0)
 
+        # ---- 调度：窗口轮询（默认） vs 自定义 cron（高级） ----
+        self._poll_minutes = _as_int(
+            cfg.get("poll_minutes"), DEFAULT_POLL_MINUTES, minimum=1
+        )
+        self._poll_minutes = min(self._poll_minutes, 30)
+        self._draw_window = _as_int(
+            cfg.get("draw_window"), DEFAULT_DRAW_WINDOW, minimum=1
+        )
+        self._draw_window = min(self._draw_window, 15)
         cron = str(cfg.get("cron") or "").strip()
-        self._cron = cron or "*/30 * * * *"
+        # 老配置里存的默认值等价于「没自定义」，静默迁移到窗口调度，
+        # 否则用户升级后仍被卡在严格的 00/30 分上，正是本次要修的 bug。
+        self._cron = "" if cron == LEGACY_CRON else cron
 
     # ------------------------------------------------------------------
     # 日志出口与宿主回调
@@ -1124,12 +1188,32 @@ class Sbzbjz(_PluginBase):
             },
             # ---- 调度 ----
             {
+                "id": "poll_minutes",
+                "title": "轮询间隔（分钟）",
+                "type": "number",
+                "default": self._poll_minutes,
+                "tooltip": (
+                    "每 N 分钟唤醒一次；只在下方开奖窗口内真正请求站点。"
+                    "开奖并不是严格整点/半点，写死 */30 会扑空。"
+                ),
+            },
+            {
+                "id": "draw_window",
+                "title": "开奖窗口（±分钟）",
+                "type": "number",
+                "default": self._draw_window,
+                "tooltip": (
+                    "围绕整点与半点前后各 N 分钟抓取。"
+                    "默认 ±12 覆盖实测开奖 08:32/16:51/17:24/18:40/02:33/06:52。"
+                ),
+            },
+            {
                 "id": "cron",
-                "title": "执行周期",
+                "title": "自定义 cron（高级）",
                 "type": "text",
                 "default": self._cron,
-                "placeholder": "*/30 * * * *",
-                "tooltip": "标准 5 段 cron 表达式",
+                "placeholder": "留空 = 使用上面的窗口调度",
+                "tooltip": "留空即用窗口调度；填写后完全按此 5 段表达式执行，忽略上面两项",
             },
         ]
 
@@ -1166,6 +1250,8 @@ class Sbzbjz(_PluginBase):
             "max_stake_per_day": self._max_stake_per_day,
             "stop_loss": self._stop_loss,
             "take_profit": self._take_profit,
+            "poll_minutes": self._poll_minutes,
+            "draw_window": self._draw_window,
             "cron": self._cron,
         }
         try:
@@ -1516,28 +1602,56 @@ class Sbzbjz(_PluginBase):
         ).start()
         return {"success": True, "message": "已触发一轮，结果请查 /status", "data": {}}
 
+    def _cron_tick(self) -> Dict[str, Any]:
+        """定时回调：先过窗口闸门，不在开奖窗口就零请求直接返回。
+
+        配置里填了自定义 cron 时完全交给用户；窗口模式下即便 trigger 已经
+        按分钟表生成，这里再判一次，防止宿主调度实现差异导致空跑烧配额。
+        """
+        if not self._cron and not _in_draw_window(window=self._draw_window):
+            return {"ok": True, "skipped": True, "reason": "不在开奖窗口内"}
+        return self._run_round("cron")
+
     def get_service(self) -> List[dict]:
         """注册公共定时任务；宿主没有 APScheduler 时静默降级。"""
-        if not self._enabled or not self._cron:
+        if not self._enabled:
             return []
         if not _HAS_CRON:
             self._log("warning", "宿主未提供 CronTrigger，定时服务未注册")
             return []
         trigger = None
-        try:
-            trigger = CronTrigger.from_crontab(self._cron, timezone=_CN_TZ)
-        except Exception:
+        if self._cron:
+            # 高级模式：用户写的 5 段 cron 说了算
             try:
-                trigger = CronTrigger.from_crontab(self._cron)
+                trigger = CronTrigger.from_crontab(self._cron, timezone=_CN_TZ)
+            except Exception:
+                try:
+                    trigger = CronTrigger.from_crontab(self._cron)
+                except Exception as exc:
+                    self._log("error", f"cron 表达式无效（{self._cron}）：{exc}")
+                    return []
+        else:
+            # 默认模式：整点/半点附近、按 poll 步进的分钟表
+            try:
+                minutes = ",".join(
+                    str(m) for m in _draw_minutes(self._poll_minutes, self._draw_window)
+                )
+                trigger = CronTrigger.from_crontab(
+                    f"{minutes} * * * *", timezone=_CN_TZ
+                )
             except Exception as exc:
-                self._log("error", f"cron 表达式无效（{self._cron}）：{exc}")
-                return []
+                self._log("error", f"生成开奖窗口调度失败：{exc}")
+                # 兜底：退化为每分钟唤醒，再由 _cron_tick 的闸门过滤
+                try:
+                    trigger = CronTrigger.from_crontab("* * * * *", timezone=_CN_TZ)
+                except Exception:
+                    return []
         return [
             {
                 "id": "SbzbjzTimer",
                 "name": "逮顺捉豹 定时采集与建议",
                 "trigger": trigger,
-                "func": self._run_round,
+                "func": self._cron_tick,
                 "kwargs": {},
             }
         ]

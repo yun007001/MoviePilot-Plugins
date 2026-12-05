@@ -562,5 +562,109 @@ class TestSiteAccess(unittest.TestCase):
         )
 
 
+class TestSchedule(unittest.TestCase):
+    """调度回归：开奖在整点/半点附近浮动，不能写死 */30。"""
+
+    # 用户实站截图里的开奖时间（时:分），全部要被覆盖
+    REAL_DRAWS = [("08:32", 8, 32), ("16:51", 16, 51), ("17:24", 17, 24),
+                  ("18:40", 18, 40), ("02:33", 2, 33), ("06:52", 6, 52)]
+
+    def test_default_window_covers_all_real_draws(self) -> None:
+        minutes = set(sbzbjz._draw_minutes(sbzbjz.DEFAULT_POLL_MINUTES,
+                                           sbzbjz.DEFAULT_DRAW_WINDOW))
+        for label, hour, minute in self.REAL_DRAWS:
+            # 窗口闸门：开奖那一刻必须落在连续窗口内
+            self.assertTrue(
+                sbzbjz._in_draw_window(datetime(2026, 12, 5, hour, minute)),
+                f"开奖 {label} 不在默认窗口内",
+            )
+            # 唤醒表：必须有一个不晚于开奖后 5 分钟的抓取点
+            offsets = [((m - minute) % 60) for m in minutes]
+            self.assertLessEqual(min(offsets), sbzbjz.DEFAULT_POLL_MINUTES,
+                                 f"开奖 {label} 之后 5 分钟内无抓取点")
+
+    def test_window_boundaries_and_outside(self) -> None:
+        self.assertTrue(sbzbjz._in_draw_window(datetime(2026, 12, 5, 8, 0)))
+        self.assertTrue(sbzbjz._in_draw_window(datetime(2026, 12, 5, 8, 30)))
+        self.assertTrue(sbzbjz._in_draw_window(datetime(2026, 12, 5, 8, 18)))  # 30-12
+        self.assertTrue(sbzbjz._in_draw_window(datetime(2026, 12, 5, 8, 42)))  # 30+12
+        self.assertFalse(sbzbjz._in_draw_window(datetime(2026, 12, 5, 8, 15)))
+        self.assertFalse(sbzbjz._in_draw_window(datetime(2026, 12, 5, 8, 45)))
+
+    def test_draw_minutes_sorted_unique_and_bounded(self) -> None:
+        for poll in (1, 3, 5, 10, 30):
+            for window in (1, 5, 12, 15):
+                minutes = sbzbjz._draw_minutes(poll, window)
+                self.assertEqual(minutes, sorted(set(minutes)))
+                self.assertTrue(all(0 <= m < 60 for m in minutes))
+        self.assertEqual(sbzbjz._draw_minutes(1, 15), list(range(60)))
+        self.assertEqual(sbzbjz._draw_minutes(5, 0), [0, 30])
+
+    def test_legacy_fixed_cron_migrates_to_window(self) -> None:
+        plugin = sbzbjz.Sbzbjz()
+        plugin._apply_config({"cron": sbzbjz.LEGACY_CRON})
+        self.assertEqual(plugin._cron, "")
+        self.assertEqual(plugin._poll_minutes, sbzbjz.DEFAULT_POLL_MINUTES)
+        self.assertEqual(plugin._draw_window, sbzbjz.DEFAULT_DRAW_WINDOW)
+
+    def test_custom_cron_kept_and_bounds_applied(self) -> None:
+        plugin = sbzbjz.Sbzbjz()
+        plugin._apply_config({
+            "cron": "7,37 * * * *", "poll_minutes": 0, "draw_window": 999,
+        })
+        self.assertEqual(plugin._cron, "7,37 * * * *")
+        self.assertEqual(plugin._poll_minutes, 1)
+        self.assertEqual(plugin._draw_window, 15)
+
+    def test_cron_tick_skips_outside_window_without_request(self) -> None:
+        plugin = sbzbjz.Sbzbjz()
+        plugin._enabled = True
+        plugin._cron = ""
+        plugin._run_round = lambda trigger="manual": {"called": True}  # type: ignore[method-assign]
+        saved = sbzbjz._now
+        try:
+            sbzbjz._now = lambda: datetime(2026, 12, 5, 8, 15)  # type: ignore[assignment]
+            out = plugin._cron_tick()
+            self.assertTrue(out.get("skipped"))
+            sbzbjz._now = lambda: datetime(2026, 12, 5, 8, 32)  # type: ignore[assignment]
+            out = plugin._cron_tick()
+            self.assertEqual(out, {"called": True})
+        finally:
+            sbzbjz._now = saved  # type: ignore[assignment]
+
+    def test_service_uses_gate_and_custom_cron(self) -> None:
+        saved_has_cron = sbzbjz._HAS_CRON
+        saved_trigger = sbzbjz.CronTrigger
+        class _FakeTrigger:
+            def __init__(self, expr: str, timezone=None) -> None:
+                if "bogus" in expr:
+                    raise ValueError("invalid cron")
+                self.expr = expr
+
+            @classmethod
+            def from_crontab(cls, expr: str, timezone=None) -> "_FakeTrigger":
+                return cls(expr, timezone)
+        try:
+            sbzbjz._HAS_CRON = False
+            self.assertEqual(sbzbjz.Sbzbjz().get_service(), [])
+            sbzbjz._HAS_CRON = True
+            sbzbjz.CronTrigger = _FakeTrigger  # type: ignore[assignment]
+            plugin = sbzbjz.Sbzbjz()
+            plugin._enabled = True
+            service = plugin.get_service()
+            self.assertEqual(len(service), 1)
+            self.assertEqual(service[0]["func"].__name__, "_cron_tick")
+            # 默认窗口调度的表达式必须是分钟网格，不再是 */30
+            self.assertIn("* * * *", service[0]["trigger"].expr)
+            self.assertNotIn("*/30", service[0]["trigger"].expr)
+            plugin._cron = "7,37 * * * *"
+            self.assertEqual(plugin.get_service()[0]["trigger"].expr, "7,37 * * * *")
+            plugin._cron = "bogus cron expression"
+            self.assertEqual(plugin.get_service(), [])
+        finally:
+            sbzbjz._HAS_CRON = saved_has_cron
+            sbzbjz.CronTrigger = saved_trigger  # type: ignore[assignment]
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
