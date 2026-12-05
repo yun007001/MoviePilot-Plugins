@@ -40,6 +40,7 @@ from .client import (
     ResponseError,
     SkyClient,
     find_formhash,
+    formhash_hint,
     mask,
 )
 from .store import (
@@ -51,7 +52,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.15"
+__version__ = "0.2.16"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -154,6 +155,13 @@ NOTIFY_SCOPE_ALL = "all"
 #: 同一句错误文案在多少秒内不重复推送。一轮接一轮的同类失败（例如站点
 #: 502、Cookie 失效）只该提醒一次，而不是每 5 分钟响一次。
 ERROR_NOTICE_INTERVAL = 1800
+
+#: 帖子页拿不到 formhash 时，依次去这些页面兜底。
+#: NexusPHP 的 formhash 由**用户 secret** 算出，同一会话在任何已登录页面上
+#: 都是同一个值，所以帖子页没有表单（未开奖帖、主题把回复区换成 AJAX 面板）
+#: 时，去首页/控制面板捞一个同样能用。这条兜底是 2026-12-05 那批
+#: 「找不到 formhash，跳过下注」日志的直接对策。
+FORMHASH_FALLBACK_PATHS = ("index.php", "usercp.php")
 
 
 def _now() -> datetime:
@@ -1847,6 +1855,60 @@ class Sbzbjz(_PluginBase):
             return False, "读不到站点 Cookie"
         return True, ""
 
+    def _ensure_formhash(self, tid: int, client=None) -> str:
+        """拿到本次回帖可用的 ``formhash``；实在拿不到返回空串。
+
+        查找顺序：内存缓存 → 帖子详情页 → 首页/控制面板兜底。
+
+        为什么要兜底：站点把骰子回复区做成了 AJAX 面板，帖子页 HTML 里
+        未必带 ``<input name="formhash">``；而 NexusPHP 的 formhash 是按
+        用户 secret 算的，**任何已登录页面上的值都一样**，所以换个页面
+        取回来照样能过校验。不这么做，就会出现「目标帖找到了、Cookie 也
+        正常，却每轮都卡在 formhash」——2026-12-05 的日志正是这样。
+        """
+        key = int(tid)
+        cached = self._formhash_cache.get(key) or self._formhash_cache.get(0)
+        if cached:
+            return cached
+        client = client if client is not None else self._client
+        if client is None:
+            return ""
+
+        hints: List[str] = []
+        try:
+            raw = client.fetch_thread(key, forumid=self._forumids[0])
+            found = find_formhash(raw)
+            if found:
+                self._formhash_cache[key] = found
+                self._formhash_cache[0] = found
+                return found
+            hints.append("帖子页 " + formhash_hint(raw))
+        except (AuthError, QuotaExceeded):
+            raise
+        except Exception as exc:
+            hints.append(f"帖子页抓取失败：{exc}")
+
+        for path in FORMHASH_FALLBACK_PATHS:
+            try:
+                page = client.fetch_home(path=path)
+            except (AuthError, QuotaExceeded):
+                raise
+            except Exception as exc:
+                hints.append(f"{path} 抓取失败：{exc}")
+                continue
+            found = find_formhash(page)
+            if found:
+                self._formhash_cache[key] = found
+                self._formhash_cache[0] = found
+                self._log("info", f"帖子 {key} 页面没有表单，已从 {path} 取到 formhash")
+                return found
+            hints.append(f"{path} " + formhash_hint(page))
+
+        # 这条日志要能一眼区分「页面里压根没这个词」和「有但认不出来」，
+        # 否则下一轮还是只能靠猜。
+        self._log("warning", f"帖子 {key} 取不到 formhash｜" + "；".join(hints))
+        return ""
+
     def _find_pending_target(self, candidates, client=None) -> int:
         """按列表顺序确认「尚未开奖、可下注」的帖子，返回 tid；找不到返回 0。
 
@@ -1872,6 +1934,7 @@ class Sbzbjz(_PluginBase):
             formhash = find_formhash(raw)
             if formhash:
                 self._formhash_cache[tid] = formhash
+                self._formhash_cache[0] = formhash
             if parsers.looks_pending(raw):
                 self._log("info", f"兜底找到可下注帖 {tid}（尚未开奖）")
                 return tid
@@ -1989,6 +2052,8 @@ class Sbzbjz(_PluginBase):
         formhash = find_formhash(raw)
         if formhash:
             self._formhash_cache[tid] = formhash
+            # 0 号键存「本会话用过的任意一个 formhash」，帖子页没有表单时直接复用
+            self._formhash_cache[0] = formhash
 
         settle = parsers.try_extract_settle(raw, self._settle_pattern)
         if settle is not None and store.thread_status(tid) == ST_SUBMITTED:
@@ -2199,11 +2264,11 @@ class Sbzbjz(_PluginBase):
                             "有建议但本轮没有尚未开奖的帖子可回复，本轮不参与",
                         )
                     else:
-                        formhash = self._formhash_cache.get(target) or find_formhash(
-                            client.fetch_thread(target, forumid=self._forumids[0])
-                        )
+                        formhash = self._ensure_formhash(target, client)
                         if not formhash:
-                            self._log("warning", f"帖子 {target} 找不到 formhash，跳过下注")
+                            # _ensure_formhash 已经把「为什么取不到」写进日志了，
+                            # 这里只补一句结论，不再重复诊断细节。
+                            self._log("warning", f"帖子 {target} 无可用 formhash，本轮跳过下注")
                         else:
                             ok2, reason2 = store.check_risk(
                                 max_bets_per_day=self._max_bets_per_day,

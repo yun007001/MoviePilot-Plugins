@@ -599,22 +599,78 @@ class SkyClient:
 
 # formhash 是论坛表单令牌，属于**技术参数**而非业务字段，
 # 所以放在网络层而不是 parsers（parsers 只管骰子/帖子/盈亏）。
-FORMHASH_PATTERN = re.compile(
-    r"(?:formhash\s*[=:]\s*[\"']?|name=[\"']formhash[\"']\s+value=[\"'])"
-    r"([0-9a-z]{6,16})",
-    re.I,
+#
+# 为什么不是一个正则：不同主题/模板写 formhash 的方式完全不一样，实测过的写法有
+#   <input type="hidden" name="formhash" value="1a2b3c4d" />      ← NexusPHP 标准
+#   <input value="1a2b3c4d" name="formhash" />                     ← 属性顺序反了
+#   <input type=hidden name=formhash value=1a2b3c4d>               ← 属性不带引号
+#   <script>var formhash = "1a2b3c4d";</script>                     ← 内联 JS
+#   <div data-formhash="1a2b3c4d">                                  ← 自定义面板（骰子区就是这类）
+# 只写死其中一种，就会出现「页面明明有 formhash，插件却说找不到」——
+# 2026-12-05 那次日志里连续十几轮 "帖子 86291 找不到 formhash，跳过下注" 就是它。
+#
+# token 长度也不再钉死 6–16 位：NexusPHP 是 8 位十六进制，但主题改成
+# ``substr(md5(), 0, 10)`` 之类的站点也有，宽松到 6–40 位并允许 ``._-``。
+_TOKEN = r"([0-9A-Za-z][0-9A-Za-z._-]{5,39})"
+
+FORMHASH_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # name/id=formhash 在前，value= 在后（中间允许夹 type、class 等属性）
+    re.compile(
+        r"(?:name|id)\s*=\s*[\"']?formhash[\"']?[^>]{0,120}?value\s*=\s*[\"']?" + _TOKEN,
+        re.I,
+    ),
+    # value= 在前，name/id=formhash 在后
+    re.compile(
+        r"value\s*=\s*[\"']?" + _TOKEN + r"[\"']?[^>]{0,120}?(?:name|id)\s*=\s*[\"']?formhash[\"']?",
+        re.I,
+    ),
+    # 内联 JS / JSON：formhash = "xxx" / "formhash": "xxx" / {"formhash":"xxx"}
+    # key 两侧可能带引号，所以先把引号吞掉再认分隔符。
+    re.compile(r"[\"']?formhash[\"']?\s*[=:]\s*[\"']" + _TOKEN, re.I),
+    # data 属性：data-formhash="xxx"（含 data.formhash 这种驼峰读取）
+    re.compile(r"data[-.]formhash\s*[=:]\s*[\"']" + _TOKEN, re.I),
+    # 兜底：formhash 后面直接跟一个裸 token（无引号、无等号也可）
+    re.compile(r"formhash\s*[=:]\s*" + _TOKEN, re.I),
 )
+
+#: 向后兼容：早期代码与测试只引用这一个正则。
+FORMHASH_PATTERN = FORMHASH_PATTERNS[0]
 
 
 def find_formhash(html: str) -> str | None:
     """从页面里找 ``formhash``，找不到返回 ``None``。
 
-    找不到不是错误（可能是未登录），上层据此决定是跳过还是报 Cookie 失效。
+    找不到不是错误（可能是未登录，也可能这一页本来就没有表单），
+    上层据此决定是换个页面再找、跳过，还是报 Cookie 失效。
     """
     if not html:
         return None
-    match = FORMHASH_PATTERN.search(html)
-    return match.group(1) if match else None
+    for pattern in FORMHASH_PATTERNS:
+        match = pattern.search(html)
+        if not match:
+            continue
+        value = (match.group(1) or "").strip()
+        # 极少数页面会把 "formhash" 这个词本身当成属性值回显，排除掉
+        if value and value.lower() != "formhash":
+            return value
+    return None
+
+
+def formhash_hint(html: str) -> str:
+    """给日志用的诊断信息：页面里到底有没有 ``formhash`` 字样、出现在什么上下文。
+
+    这条存在的唯一理由是省掉一轮瞎猜——「页面里一次都没出现」和
+    「出现了但正则没认出来」是两种完全不同的故障，处理方式也不同。
+    """
+    if not html:
+        return "响应为空"
+    lower = html.lower()
+    hits = lower.count("formhash")
+    if hits == 0:
+        return f"页面长度 {len(html)}，全文一次都没出现 formhash 字样"
+    pos = lower.find("formhash")
+    snippet = html[max(0, pos - 60): pos + 120].replace("\r", " ").replace("\n", " ")
+    return f"页面长度 {len(html)}，formhash 出现 {hits} 次，首处上下文：…{snippet}…"
 
 
 __all__ = [
@@ -625,6 +681,9 @@ __all__ = [
     "DEFAULT_MIN_INTERVAL",
     "DEFAULT_TIMEOUT",
     "FORMHASH_PATTERN",
+    "FORMHASH_PATTERNS",
+    "find_formhash",
+    "formhash_hint",
     "NetworkError",
     "QuotaExceeded",
     "Response",

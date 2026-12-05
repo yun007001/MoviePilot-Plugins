@@ -130,6 +130,33 @@ class TestParsers(unittest.TestCase):
         )
         self.assertIsNone(sb_client.find_formhash("<html></html>"))
 
+    def test_formhash_tolerates_template_variants(self) -> None:
+        """站点换主题就可能换写法，认不出来就等于「永远不下注」。"""
+        cases = {
+            # 属性顺序反过来
+            '<input value="a1b2c3d4" type="hidden" name="formhash" />': "a1b2c3d4",
+            # 属性不加引号
+            "<input type=hidden name=formhash value=e5f6a7b8>": "e5f6a7b8",
+            # 内联 JS
+            '<script>var formhash = "0a1b2c3d";</script>': "0a1b2c3d",
+            # JSON
+            '{"formhash": "9f8e7d6c"}': "9f8e7d6c",
+            # 自定义面板的 data 属性
+            '<div class="dice" data-formhash="1122334455"></div>': "1122334455",
+            # name 与 value 之间夹了别的属性
+            '<input type="hidden" name="formhash" id="fh" class="x" value="abcdef12" />': "abcdef12",
+        }
+        for html, expected in cases.items():
+            self.assertEqual(sb_client.find_formhash(html), expected, html)
+
+    def test_formhash_hint_distinguishes_causes(self) -> None:
+        """诊断信息要能区分「页面没这个词」和「有但没认出来」。"""
+        absent = sb_client.formhash_hint("<html><body>hello</body></html>")
+        self.assertIn("一次都没出现", absent)
+        present = sb_client.formhash_hint('<form data-token="1"><b>formhash</b></form>')
+        self.assertIn("出现", present)
+        self.assertIn("formhash", present)
+
     def test_mask_never_leaks(self) -> None:
         secret = "abcdefghijklmnopqrstuvwxyz"
         masked = sb_client.mask(f"Cookie: {secret}; formhash=12345678")
@@ -338,9 +365,19 @@ class _FakeClient:
         # 可选：列表页里追加一个「尚未开奖」的帖子，作为下注目标。
         self.pending_tid: int | None = None
         self.pending_draw: str = "2026-12-05 15:00:00"
+        # 站点把回复区做成 AJAX 面板时，帖子页 HTML 里根本不含 formhash。
+        # 置 False 模拟这种站点，用来验证「换页面兜底」这条路径。
+        self.thread_has_formhash = True
+        # 首页/控制面板上的 formhash（NexusPHP 同一会话下与帖子页同值）。
+        self.home_formhash = "cafe1234beef"
+        self.home_calls: list[str] = []
+        # 分类计数：daily_count 里还混着账户刷新等请求，断言时不好用。
+        self.list_pages: list[int] = []
+        self.thread_tids: list[int] = []
 
     def fetch_list(self, forumid: int, page: int = 1, **_kwargs: object) -> str:
         self.daily_count += 1
+        self.list_pages.append(page)
         html = self.html
         if self.pending_tid:
             html += (
@@ -351,15 +388,23 @@ class _FakeClient:
 
     def fetch_thread(self, tid: int, page: int = 1, **_kwargs: object) -> str:
         self.daily_count += 1
-        if self.pending_tid and tid == self.pending_tid:
-            # 尚未开奖：标题只有时间、没有【】结果，但带 formhash 可回复。
-            return (
-                f"本轮开奖时间: {self.pending_draw}"
-                '<input type="hidden" name="formhash" value="deadbeef1234" />'
-            )
-        return (
-            "本轮开奖时间: 2026-12-05 06:41:15 【 大 2,3,4 】"
+        self.thread_tids.append(tid)
+        formhash = (
             '<input type="hidden" name="formhash" value="deadbeef1234" />'
+            if self.thread_has_formhash
+            else ""
+        )
+        if self.pending_tid and tid == self.pending_tid:
+            # 尚未开奖：标题只有时间、没有【】结果。
+            return f"本轮开奖时间: {self.pending_draw}{formhash}"
+        return f"本轮开奖时间: 2026-12-05 06:41:15 【 大 2,3,4 】{formhash}"
+
+    def fetch_home(self, path: str = "index.php", **_kwargs: object) -> str:
+        self.daily_count += 1
+        self.home_calls.append(path)
+        return (
+            f"欢迎回来"
+            f'<input type="hidden" name="formhash" value="{self.home_formhash}" />'
         )
 
     def reply_bet(self, tid: int, message: str, formhash: str, **_kwargs: object) -> str:
@@ -500,6 +545,29 @@ class TestPlugin(unittest.TestCase):
         self.assertIn(out["suggestion"]["play_name"], message)
         self.assertEqual(len(out["bets"]), 1)
 
+    def test_bets_even_when_thread_page_has_no_formhash(self) -> None:
+        """回归：站点把回复区做成 AJAX 面板时，帖子页 HTML 里没有 formhash。
+
+        2026-12-05 的真实故障就是这个——日志连续十几轮敲
+        「帖子 86291 找不到 formhash，跳过下注」，目标帖明明找对了，
+        却永远发不出去。修法是换一个已登录页面把 formhash 取回来。"""
+        self.plugin._cookie = "cdb_sid=test123"
+        self.plugin._miss_threshold = {dice.SHUNZI: 0, dice.BAOZI: 0}
+        self.plugin._min_sample = 1
+        self.plugin._min_bet = 500
+        self.plugin._max_bet = 500
+        self.client.pending_tid = 888
+        self.client.thread_has_formhash = False
+
+        out = self.plugin._run_round("test")
+
+        self.assertTrue(out["ok"], out["message"])
+        self.assertEqual(len(self.client.replies), 1, "帖子页没有表单也必须能发出去")
+        tid, _message, formhash = self.client.replies[0]
+        self.assertEqual(tid, 888)
+        self.assertEqual(formhash, self.client.home_formhash)
+        self.assertIn("index.php", self.client.home_calls)
+
     def test_bootstrap_then_incremental(self) -> None:
         """首轮补齐中；样本达标后只翻列表页，不再重复抓老帖详情。"""
         first = self.plugin._run_round("test")
@@ -509,14 +577,16 @@ class TestPlugin(unittest.TestCase):
         self.assertEqual(len(self.store.history()), 1)
 
         self.plugin._bootstrap_size = 1
-        before = self.client.daily_count
+        self.client.list_pages.clear()
+        self.client.thread_tids.clear()
         second = self.plugin._run_round("test")
         self.assertTrue(second["ok"], second["message"])
         self.assertFalse(second["bootstrapping"])
         self.assertEqual(second["scanned"], 0)
         self.assertEqual(len(self.store.history()), 1)
-        # 只翻了 2 页列表，没有再请求详情页
-        self.assertEqual(self.client.daily_count - before, 2)
+        # 只翻了 2 页列表，没有再请求详情页（账户刷新那一次不算采集请求）
+        self.assertEqual(len(self.client.list_pages), 2)
+        self.assertEqual(self.client.thread_tids, [])
 
     def test_status_api_shape(self) -> None:
         payload = self.plugin.api_status()
