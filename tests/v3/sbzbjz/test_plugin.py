@@ -484,6 +484,28 @@ class TestStore(unittest.TestCase):
         self.assertFalse(self.store.day_snapshot()["halted"])
         self.assertEqual(self.store.day_snapshot()["halt_reason"], "")
 
+    def test_auto_recover_halt_only_for_soft_stop(self) -> None:
+        # 软停盘（连续失败）且失败计数归零 → 自动解除
+        self.store.record_error("结算 bug 触发失败")
+        self.store.halt_day("连续失败 5 次，已停止当日任务")
+        self.store.reset_failures()  # 归零，模拟新代码跑起来后无新增失败
+        self.assertTrue(self.store.auto_recover_halt())
+        ok, _reason = self.store.check_risk()
+        self.assertTrue(ok)
+        self.assertFalse(self.store.day_snapshot()["halted"])
+
+        # 硬故障（Cookie 失效）不能被 auto_recover 误解除
+        self.store.halt_day("站点 Cookie 失效，需重新登录")
+        self.assertFalse(self.store.auto_recover_halt())
+        ok, _reason = self.store.check_risk()
+        self.assertFalse(ok)
+
+        # 失败计数还没归零时，软停盘也不解除（等下一轮）
+        self.store.clear_halt()
+        self.store.record_error("又失败一次")
+        self.store.halt_day("连续失败 1 次，已停止当日任务")
+        self.assertFalse(self.store.auto_recover_halt())
+
     def test_failures_and_roll_day(self) -> None:
         self.store.record_error("失败一次")
         self.assertEqual(self.store.summary()["consecutive_failures"], 1)

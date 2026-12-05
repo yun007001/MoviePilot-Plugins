@@ -56,7 +56,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.26"
+__version__ = "0.2.27"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -2347,6 +2347,13 @@ class Sbzbjz(_PluginBase):
                 self._log("info", "跨日：当日统计已重置")
                 if client.daily_count:
                     client.reset_daily()
+
+            # 自愈：旧版「连续失败」触发的停盘是持久化的，且旧版跨日不清它。
+            # 只要失败计数已归零（说明本轮起不再有新增失败），就自动解除这种
+            # 软停盘——不用等跨日、也不用手动点 /resume。Cookie 失效/配额耗尽
+            # 这类硬故障仍保留人工干预（下面单独判断）。
+            if store.auto_recover_halt():
+                self._log("info", "已自动解除「连续失败」停盘，恢复下注与结算")
 
             # 先刷新用户名/魔力值（10 分钟内不重复抓），失败只跳过
             self._refresh_profile(store=store, client=client)
