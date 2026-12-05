@@ -51,7 +51,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.13"
+__version__ = "0.2.14"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -1937,6 +1937,9 @@ class Sbzbjz(_PluginBase):
             # 标记成 ST_FAILED 会让它在开奖后永久不再被抓，反而漏掉这一局。
             if parsers.looks_pending(raw):
                 self._log("debug", f"帖子 {tid} 尚未开奖，保留待下轮再抓")
+                # 尚未开奖 = 正在接受下注，是本轮唯一合法的回帖目标。
+                draw_at = parsers.extract_draw_time(raw) or _fmt_dt(_now())
+                out["bet_targets"].append((draw_at, tid))
                 return
             # 真·解析失败（页面有【】但格式对不上）：用 ST_FAILED 暴露出来。
             store.upsert_thread(tid, status=ST_FAILED, parse_error=str(exc)[:200])
@@ -1963,6 +1966,8 @@ class Sbzbjz(_PluginBase):
             "action": strategy.ACTION_SKIP,
             "bets": [],
             "notice": "",
+            # 本轮发现的「尚未开奖、可回复下注」的帖子 (draw_at, tid)，按开奖时间取最新。
+            "bet_targets": [],
         }
         with self._lock:
             if self._running:
@@ -2046,7 +2051,6 @@ class Sbzbjz(_PluginBase):
             # 顺序随机，降低被识别为固定脚本的概率；限速由客户端 Throttle 负责
             random.shuffle(fresh)
             out["scanned"] = len(fresh)
-            processed: List[int] = []
             req_limit = int(self._max_requests_per_day)
             for tid in fresh[:budget]:
                 if self._stop_event.is_set():
@@ -2057,8 +2061,6 @@ class Sbzbjz(_PluginBase):
                     self._log("warning", "当日请求配额已用尽，提前结束本轮扫描")
                     break
                 self._scan_thread(tid, out, store=store, client=client)
-                if store.thread_status(tid) == ST_PARSED:
-                    processed.append(tid)
                 # 失败即停：连续失败达到阈值立刻终止本轮，不再继续消耗配额与请求。
                 # 之前只在循环结束后判断，会先打满 budget 次失败请求才停，白白浪费一整天额度。
                 if int(store.summary().get("consecutive_failures") or 0) >= max(
@@ -2106,10 +2108,20 @@ class Sbzbjz(_PluginBase):
                 if not can_bet:
                     self._log("info", f"本轮只提示不下注：{why}")
                 else:
-                    # 只回复本轮刚解析的新帖，绝不回头给历史帖追加回复
-                    target = next((tid for tid in processed if tid), 0)
+                    # 下注目标：本轮发现的「尚未开奖、正在接受下注」的帖子，
+                    # 取开奖时间最近（最新）的那一帖。绝不能回复已开奖的历史帖。
+                    targets = out.get("bet_targets") or []
+                    if targets:
+                        # (draw_at, tid) 按开奖时间字符串排序，取最新
+                        targets_sorted = sorted(targets, key=lambda x: x[0])
+                        target = targets_sorted[-1][1]
+                    else:
+                        target = 0
                     if not target:
-                        self._log("warning", "有建议但没有本轮新解析的帖子，本轮不参与")
+                        self._log(
+                            "warning",
+                            "有建议但本轮没有尚未开奖的帖子可回复，本轮不参与",
+                        )
                     else:
                         formhash = self._formhash_cache.get(target) or find_formhash(
                             client.fetch_thread(target, forumid=self._forumids[0])

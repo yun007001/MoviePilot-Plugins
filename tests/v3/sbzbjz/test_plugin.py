@@ -328,13 +328,28 @@ class _FakeClient:
             '<a href="forums.php?action=viewtopic&forumid=71&topicid=777">'
             "本轮开奖时间: 2026-12-05 06:41:15 【 大 2,3,4 】</a>"
         )
+        # 可选：列表页里追加一个「尚未开奖」的帖子，作为下注目标。
+        self.pending_tid: int | None = None
+        self.pending_draw: str = "2026-12-05 15:00:00"
 
     def fetch_list(self, forumid: int, page: int = 1, **_kwargs: object) -> str:
         self.daily_count += 1
-        return self.html
+        html = self.html
+        if self.pending_tid:
+            html += (
+                f'<a href="forums.php?action=viewtopic&forumid=71&topicid={self.pending_tid}">'
+                f"本轮开奖时间: {self.pending_draw}</a>"
+            )
+        return html
 
     def fetch_thread(self, tid: int, page: int = 1, **_kwargs: object) -> str:
         self.daily_count += 1
+        if self.pending_tid and tid == self.pending_tid:
+            # 尚未开奖：标题只有时间、没有【】结果，但带 formhash 可回复。
+            return (
+                f"本轮开奖时间: {self.pending_draw}"
+                '<input type="hidden" name="formhash" value="deadbeef1234" />'
+            )
         return (
             "本轮开奖时间: 2026-12-05 06:41:15 【 大 2,3,4 】"
             '<input type="hidden" name="formhash" value="deadbeef1234" />'
@@ -458,18 +473,23 @@ class TestPlugin(unittest.TestCase):
         self.assertEqual(second["new_records"], 0)
 
     def test_run_round_bets_when_suggested_and_cookie_present(self) -> None:
-        # 建议即下注：只要策略给出建议且读得到 Cookie，就真正回帖。
+        # 建议即下注：只要策略给出建议、读得到 Cookie、且本轮有「尚未开奖」的
+        # 帖子可回复，就真正回帖到那个未开奖帖（绝不能回已开奖的历史帖）。
         self.plugin._cookie = "cdb_sid=test123"
         self.plugin._miss_threshold = {dice.SHUNZI: 0, dice.BAOZI: 0}
         self.plugin._min_sample = 1
         self.plugin._min_bet = 500
         self.plugin._max_bet = 500
+        # 列表里追加一个「尚未开奖」的帖子，作为本轮唯一合法下注目标。
+        self.client.pending_tid = 888
+        self.client.pending_draw = "2026-12-05 15:00:00"
         out = self.plugin._run_round("test")
         self.assertTrue(out["ok"], out["message"])
         self.assertEqual(out["action"], strategy.ACTION_BET)
         self.assertEqual(len(self.client.replies), 1)
         tid, message, _formhash = self.client.replies[0]
-        self.assertEqual(tid, 777)
+        # 回帖目标是未开奖帖 888，而不是已开奖的历史帖 777。
+        self.assertEqual(tid, 888)
         self.assertIn(out["suggestion"]["play_name"], message)
         self.assertEqual(len(out["bets"]), 1)
 
