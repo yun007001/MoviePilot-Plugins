@@ -56,7 +56,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.36"
+__version__ = "0.2.37"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -2515,7 +2515,9 @@ class Sbzbjz(_PluginBase):
             else:
                 net = -amount
                 result = "lose"
-            store.record_settle(tid, result, net)
+            # 用这笔注的下注时间归属周期：补齐积压注时若一律记成「此刻」，
+            # 几天前的输赢会全堆到今天（出现「今日 14 笔却亏 2.9 万」）。
+            store.record_settle(tid, result, net, when=item.get("bet_at"))
             settled += 1
             self._log(
                 "info",
@@ -2649,7 +2651,8 @@ class Sbzbjz(_PluginBase):
             else:
                 net = -amount
                 result = "lose"
-            store.record_settle(tid, result, net)
+            # 归属到**开奖时间**，这样补结算旧注时今日/本周的数字仍然对得上账。
+            store.record_settle(tid, result, net, when=draws[idx][0].isoformat())
             settled += 1
             self._log(
                 "info",
@@ -2671,7 +2674,21 @@ class Sbzbjz(_PluginBase):
         """离线结算总入口：先按 tid 精确匹配，再按时间就近匹配。"""
         if store is None:
             return 0
-        return self._settle_by_history(store) + self._settle_by_time(store)
+        settled = self._settle_by_history(store) + self._settle_by_time(store)
+        # 把历史流水的结算时间戳修正到「下注/开奖那天」（幂等，已修正的会跳过），
+        # 否则补齐积压注时今日/本周的盈亏会被几天的旧账一次性灌爆。
+        try:
+            fixed = store.restamp_settle_ledger()
+        except Exception:
+            fixed = 0
+        if fixed:
+            self._log("info", f"修正 {fixed} 条结算流水的归属时间")
+        if settled or fixed:
+            try:
+                store.save()
+            except Exception:
+                pass
+        return settled
 
     def _log_settle_probe(self, tid: int, raw: str, bet_text: str) -> None:
         """结算匹配不上时，每个帖子每进程只打一次探针，避免刷屏。"""

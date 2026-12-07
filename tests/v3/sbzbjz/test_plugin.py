@@ -1462,6 +1462,36 @@ class TestSettleByHistory(unittest.TestCase):
         self.assertEqual(day["losses"], 0)
         self.assertEqual(day["profit"], 0)
 
+    def test_settle_attributed_to_draw_time_not_now(self) -> None:
+        """补结算几天前的旧注时，盈亏要落在开奖那天，不能全堆到「今日」。
+
+        否则会出现「今日 14 笔却亏 2.9 万」这种自相矛盾的显示——笔数是今天的，
+        亏损却是几天前的。
+        """
+        self.store.record_bet(9004, dice.BAOZI, 1000, bet_text="豹子 1000")
+        self.store.upsert_thread(9004, bet_at="2026-12-01T10:00:00+08:00")
+        self.store.add_history(9004, (1, 2, 4), dice.SHUNZI, at="2026-12-01 10:12:00")
+        settled = self.plugin._settle_by_time(self.store)
+        self.assertEqual(settled, 1)
+        today = self.store.period_stats()["today"]
+        self.assertEqual(int(today["profit"]), 0)
+        self.assertEqual(int(today["losses"]), 0)
+
+    def test_restamp_settle_ledger_moves_ts_to_bet_at(self) -> None:
+        """旧版结算流水一律写「此刻」，补账后要把时间戳改回下注那天。"""
+        self.store.record_bet(9005, dice.BAOZI, 500, bet_text="豹子 500")
+        self.store.upsert_thread(9005, bet_at="2026-12-03T09:00:00+08:00")
+        # 模拟旧数据：结算流水的时间戳是「今天」，不是下注那天
+        self.store._append_ledger(
+            {"kind": "settle", "tid": 9005, "result": "lose", "amount": -500}
+        )
+        today_before = self.store.period_stats()["today"]
+        self.assertEqual(int(today_before["profit"]), -500)
+        fixed = self.store.restamp_settle_ledger()
+        self.assertEqual(fixed, 1)
+        today_after = self.store.period_stats()["today"]
+        self.assertEqual(int(today_after["profit"]), 0)
+
     def test_api_settle_reports_counts(self) -> None:
         """手动结算接口应立刻返回「结算几笔、待开奖 before→after」。"""
         self.store.record_bet(104, dice.BAOZI, 1000, bet_text="豹子 1000")

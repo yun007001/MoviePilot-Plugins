@@ -447,9 +447,19 @@ class Store:
                 bet_at=_now_iso(),
             )
 
-    def record_settle(self, tid: int, result: str, amount: int) -> None:
-        """记一笔结算。``result`` 为 ``win``/``lose``，``amount`` 为净盈亏（带符号）。"""
+    def record_settle(
+        self, tid: int, result: str, amount: int, when: str | None = None
+    ) -> None:
+        """记一笔结算。``result`` 为 ``win``/``lose``，``amount`` 为净盈亏（带符号）。
+
+        Args:
+            when: 这笔输赢应归属的时间，通常是**开奖时间**。周期战绩（今日/本周）
+                是按流水 ``ts`` 分桶的，如果这里不传、一律用「此刻」，那么在补齐
+                积压注时会把好几天前的输赢全堆到今天，出现「今日 14 笔却亏 2.9 万」
+                这种自相矛盾的显示。传开奖时间才能让数字对得上账。
+        """
         with self._lock:
+            stamp = str(when or _now_iso())
             day = self._state["day"]
             totals = self._state["totals"]
             if result == "win":
@@ -461,15 +471,53 @@ class Store:
             day["profit"] += int(amount)
             totals["profit"] += int(amount)
             self._append_ledger(
-                {"kind": "settle", "tid": int(tid), "result": result, "amount": int(amount)}
+                {
+                    "kind": "settle",
+                    "tid": int(tid),
+                    "result": result,
+                    "amount": int(amount),
+                    "ts": stamp,
+                }
             )
             self.upsert_thread(
                 tid,
                 status=ST_SETTLED,
                 settle=result,
                 settle_amount=int(amount),
-                settled_at=_now_iso(),
+                settled_at=stamp,
             )
+
+    def restamp_settle_ledger(self) -> int:
+        """把「结算流水」的归属时间改回该笔注的下注时间。
+
+        背景：0.2.36 之前结算流水一律写「此刻」，所以补结算几天前的积压注时，
+        那几天的亏损全堆到了今天，页面上出现「今日 14 笔却亏 2.9 万」这种对不上
+        账的显示。这个方法按 tid 找回每笔注的 ``bet_at`` 重新打时间戳，把历史
+        流水一次性修正过来；已正确的时间戳会被跳过（幂等）。
+
+        Returns:
+            实际修正的条数。
+        """
+        with self._lock:
+            threads = self._state.get("threads") or {}
+            fixed = 0
+            for entry in self._state.get("ledger") or []:
+                if entry.get("kind") != "settle":
+                    continue
+                try:
+                    tid = int(entry.get("tid") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if tid <= 0 or entry.get("restamped"):
+                    continue
+                item = threads.get(str(tid)) or {}
+                bet_at = str(item.get("bet_at") or "")
+                if not bet_at:
+                    continue
+                entry["ts"] = bet_at
+                entry["restamped"] = True
+                fixed += 1
+            return fixed
 
     def _append_ledger(self, entry: dict[str, Any]) -> None:
         """追加一条下注/结算流水（调用方必须已持有锁）。
