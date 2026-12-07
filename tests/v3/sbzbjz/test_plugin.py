@@ -1417,6 +1417,17 @@ class TestSettleByHistory(unittest.TestCase):
         self.assertEqual(settled, 1)
         self.assertEqual(self.store.day_snapshot()["profit"], -500)
 
+    def test_time_match_settles_when_tid_differs(self) -> None:
+        """真机现象：下注帖 tid 与开奖 tid 不是一套编号，必须能按时间结算。"""
+        self.store.record_bet(9001, dice.BAOZI, 1000, bet_text="豹子 1000")
+        self.store.upsert_thread(9001, bet_at="2026-12-07T12:16:45+08:00")
+        # 开奖记录的 tid 完全不同，但时间落在下注之后
+        self.store.add_history(7777, (1, 2, 3), dice.SHUNZI, at="2026-12-07 12:28:37")
+        settled = self.plugin._settle_by_time(self.store)
+        self.assertEqual(settled, 1)
+        self.assertEqual(self.store.thread_status(9001), store.ST_SETTLED)
+        self.assertEqual(self.store.day_snapshot()["profit"], -1000)
+
     def test_api_settle_reports_counts(self) -> None:
         """手动结算接口应立刻返回「结算几笔、待开奖 before→after」。"""
         self.store.record_bet(104, dice.BAOZI, 1000, bet_text="豹子 1000")

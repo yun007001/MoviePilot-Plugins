@@ -56,7 +56,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.32"
+__version__ = "0.2.33"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -1911,7 +1911,7 @@ class Sbzbjz(_PluginBase):
         except Exception:
             before = -1
         try:
-            settled = self._settle_by_history(store)
+            settled = self._settle_offline(store)
         except Exception as exc:
             return {"success": False, "message": f"离线结算失败：{exc}", "data": {}}
         try:
@@ -2367,7 +2367,7 @@ class Sbzbjz(_PluginBase):
             return 0
         username = str((store.profile() or {}).get("username") or "")
         # 主路径：按开奖结果离线判定（含早先被「放弃网络轮询」的积压注）。
-        settled = self._settle_by_history(store)
+        settled = self._settle_offline(store)
         for item in store.pending_settle():
             tid = int(item.get("tid") or 0)
             if tid <= 0:
@@ -2537,6 +2537,113 @@ class Sbzbjz(_PluginBase):
                 drawn[tid] = play
         return drawn
 
+    @staticmethod
+    def _parse_ts_local(value: Any) -> datetime | None:
+        """宽松解析时间戳：兼容 ``2026-12-07 13:01:31`` 与 ISO 带时区两种写法。"""
+        s = str(value or "").strip().replace("T", " ")
+        if not s:
+            return None
+        try:
+            dt = datetime.fromisoformat(s)
+        except (ValueError, TypeError):
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_CN_TZ)
+        return dt
+
+    def _settle_by_time(self, store=None, max_wait_minutes: int = 45) -> int:
+        """按「下注时间之后的下一次开奖」结算。
+
+        为什么必须有这条路径：真机诊断显示，下注帖的 tid 与开奖结果的 tid
+        **不是同一套编号**——68 笔待结算全部落在历史 tid 区间内，却 0 笔能按
+        tid 命中。按 tid 匹配因此永远结算不了。
+
+        而时间轴是连续可靠的：每笔注都押在「当前待开奖那一轮」，它之后的
+        下一次开奖就是这注的结果。这里以 ``bet_at`` 为锚，取之后最近、且尚未
+        被别的注占用的那次开奖；间隔超过 ``max_wait_minutes`` 视为那一轮没开
+        （或历史有缺口），跳过不猜。
+
+        Args:
+            store: 账本。
+            max_wait_minutes: 允许的最大等待分钟数（开奖间隔约 10 分钟）。
+
+        Returns:
+            本次结算笔数。
+        """
+        if store is None:
+            return 0
+        try:
+            history = store.history()
+        except Exception:
+            return 0
+        draws: list[tuple[datetime, str]] = []
+        for rec in history or []:
+            at = self._parse_ts_local(rec.get("at") or rec.get("time"))
+            play = str(rec.get("play") or "")
+            if at is not None and play in dice.PAYOUT:
+                draws.append((at, play))
+        if not draws:
+            return 0
+        draws.sort(key=lambda x: x[0])
+        used: set[int] = set()
+        alias = {"豹子": dice.BAOZI, "顺子": dice.SHUNZI}
+        try:
+            pending = store.pending_settle(include_give_up=True)
+        except Exception:
+            return 0
+        far = datetime.max.replace(tzinfo=_CN_TZ)
+
+        def _bet_ts(item: dict) -> datetime:
+            return self._parse_ts_local(item.get("bet_at")) or far
+
+        settled = 0
+        for item in sorted(pending, key=_bet_ts):
+            bet_at = self._parse_ts_local(item.get("bet_at"))
+            if bet_at is None:
+                continue
+            raw_play = str(item.get("play") or "").strip()
+            play = alias.get(raw_play, raw_play)
+            amount = int(item.get("bet") or 0)
+            if play not in dice.PAYOUT or amount <= 0:
+                continue
+            match: tuple[int, str] | None = None
+            for idx, (at, actual) in enumerate(draws):
+                if idx in used or at <= bet_at:
+                    continue
+                if (at - bet_at).total_seconds() > max_wait_minutes * 60:
+                    break
+                match = (idx, actual)
+                break
+            if match is None:
+                continue
+            idx, actual = match
+            used.add(idx)
+            tid = int(item.get("tid") or 0)
+            if play == actual:
+                net = int(round(amount * (dice.PAYOUT[play] - 1.0)))
+                result = "win"
+            else:
+                net = -amount
+                result = "lose"
+            store.record_settle(tid, result, net)
+            settled += 1
+            self._log(
+                "info",
+                f"帖子 {tid} 按时间匹配结算：押 {play} 开 {actual} @ "
+                f"{at:%m-%d %H:%M} → {'赢' if result == 'win' else '输'} {net:+d}",
+            )
+            if result == "win":
+                self._notify_win(item, net, store=store)
+        if settled:
+            self._log("info", f"按时间匹配结算 {settled} 笔")
+        return settled
+
+    def _settle_offline(self, store=None) -> int:
+        """离线结算总入口：先按 tid 精确匹配，再按时间就近匹配。"""
+        if store is None:
+            return 0
+        return self._settle_by_history(store) + self._settle_by_time(store)
+
     def _log_settle_probe(self, tid: int, raw: str, bet_text: str) -> None:
         """结算匹配不上时，每个帖子每进程只打一次探针，避免刷屏。"""
         label = f"结算探针 {tid}"
@@ -2684,7 +2791,7 @@ class Sbzbjz(_PluginBase):
             # 「待开奖」会长时间不变，装完新版本看起来像没生效。提到开头后，
             # 任何一轮启动（含定时/手动）都会先把已开奖的注结算掉。
             try:
-                early = self._settle_by_history(store)
+                early = self._settle_offline(store)
                 if early:
                     out["settled"] = int(out.get("settled") or 0) + early
             except Exception as exc:
