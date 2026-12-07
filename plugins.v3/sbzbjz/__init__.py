@@ -56,7 +56,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.29"
+__version__ = "0.2.30"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -1436,10 +1436,13 @@ class Sbzbjz(_PluginBase):
             pending = int(block.get("pending") or 0)
             sign = "+" if profit >= 0 else ""
             # 「12 笔 / 盈亏 +0 / 赢 0 输 0」如果不说清还剩几笔没开奖，
-            # 看起来就像凭空糊了一个 0 上去。待结算必须写出来。
+            # 看起来就像凭空糊了一个 0 上去。待结算必须做成一眼可见的琥珀色 pill，
+            # 而不是 11px、opacity:.65 的弱化小字（浅色主题下几乎看不见）。
             pending_html = (
-                f'<span style="font-size:11px;opacity:.65;margin-left:6px">'
-                f"其中 {pending} 笔待开奖</span>"
+                '<span style="display:inline-block;margin-left:8px;padding:1px 8px;'
+                'border-radius:999px;font-size:11px;font-weight:600;'
+                'background:rgba(255,152,0,.16);color:#ef6c00">'
+                f"{pending} 笔待开奖</span>"
                 if pending > 0
                 else ""
             )
@@ -1546,21 +1549,34 @@ class Sbzbjz(_PluginBase):
         _head0 = "padding:4px 6px;text-align:left;white-space:nowrap;opacity:.75;font-weight:500"
 
         def _table(headers: List[str], rows: List[List[Any]]) -> str:
+            # 表头与数据共用同一套列定义，杜绝「表头 7 列、数据 6 列」的错位；
+            # scope="col" 让读屏器知道这是列标题。
             head = "".join(
-                f'<th style="{_head0 if i == 0 else _head}">{esc(h)}</th>'
+                f'<th scope="col" style="{_head0 if i == 0 else _head}">{esc(h)}</th>'
                 for i, h in enumerate(headers)
             )
+            # 窄屏（Vuetify 卡片常被压到 400px 左右）下 7 列表格会挤爆，
+            # 外层 overflow-x:auto 让它变成横向滚动而不是换行错乱；偶行加淡底
+            # 便于横向追行。
             body = "".join(
-                "<tr>" + "".join(
+                (
+                    '<tr style="background:rgba(128,128,128,.06)">'
+                    if idx % 2
+                    else "<tr>"
+                )
+                + "".join(
                     f'<td style="{_cell0 if i == 0 else _cell}">{esc(str(v))}</td>'
                     for i, v in enumerate(row)
-                ) + "</tr>"
-                for row in rows
+                )
+                + "</tr>"
+                for idx, row in enumerate(rows)
             )
             return (
+                '<div style="overflow-x:auto">'
                 '<table style="width:100%;border-collapse:collapse;font-size:13px;'
                 'table-layout:auto">'
                 f"<thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
+                "</div>"
             )
 
         stat_headers = ["玩法", "样本", "命中", "实际命中率", "理论概率", "当前遗漏", "最大遗漏"]
@@ -1592,33 +1608,141 @@ class Sbzbjz(_PluginBase):
             ])
         rate_table = _table(rate_headers, rate_rows_data)
 
-        notice = str(last.get("notice") or self._last_error or "本轮还没有执行记录")
+        # ---- 顶部状态条：一眼回答「在不在跑 / 有没有停盘 / 待结算几笔」----
+        day_block = state.get("day") or {}
+        halted = bool(day_block.get("halted"))
+        halt_reason = str(day_block.get("halt_reason") or "")
+        pending_total = int(state.get("pending_settle") or 0)
+        last_err = str(state.get("last_error") or self._last_error or "")
+        updated = str(state.get("updated_at") or "")
+        upd_short = updated[11:16] if len(updated) >= 16 else (updated or "—")
+        today = periods.get("today") or {}
+        today_bets = int(today.get("bets") or 0)
+        today_profit = int(today.get("profit") or 0)
+        if not self._enabled:
+            pill_bg, pill_fg, pill_txt = "rgba(128,128,128,.18)", "#616161", "未启用"
+        elif halted:
+            pill_bg, pill_fg, pill_txt = "rgba(239,108,0,.16)", "#ef6c00", "当日已停止"
+        elif last_err:
+            pill_bg, pill_fg, pill_txt = "rgba(239,108,0,.16)", "#ef6c00", "运行中（最近有报错）"
+        else:
+            pill_bg, pill_fg, pill_txt = "rgba(76,175,80,.16)", "#2e7d32", "运行中"
+        status_html = (
+            '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px">'
+            f'<span style="display:inline-flex;align-items:center;gap:6px;padding:3px 10px;'
+            f'border-radius:999px;font-size:12px;font-weight:600;'
+            f'background:{pill_bg};color:{pill_fg}">'
+            f'<span style="width:8px;height:8px;border-radius:50%;background:{pill_fg};'
+            'display:inline-block"></span>'
+            f"{esc(pill_txt)}</span>"
+            '<span style="padding:3px 10px;border-radius:999px;font-size:12px;'
+            'background:rgba(255,152,0,.16);color:#ef6c00">'
+            f"待结算 {pending_total} 笔</span>"
+            '<span style="padding:3px 10px;border-radius:999px;font-size:12px;'
+            'background:rgba(128,128,128,.14);color:inherit">'
+            f"今日 {today_bets} 笔 · "
+            f'<b style="color:{money_color(today_profit)}">'
+            f'{"+" if today_profit >= 0 else ""}{today_profit}</b> 魔力</span>'
+            f'<span style="font-size:12px;opacity:.7">最近更新 {esc(upd_short)}</span>'
+            "</div>"
+        )
+        if halted and halt_reason:
+            status_html += (
+                '<div style="margin-top:8px;font-size:12px;color:#ef6c00">'
+                f"停盘原因：{esc(halt_reason)}</div>"
+            )
+        elif last_err:
+            status_html += (
+                '<div style="margin-top:8px;font-size:12px;color:#ef6c00">'
+                f"最近错误：{esc(last_err[:160])}</div>"
+            )
+
+        # ---- 本轮建议：结论（玩法+金额）→ 依据 chips → 一行提醒 ----
+        sug = last.get("suggestion") if isinstance(last, dict) else None
+        sug = sug if isinstance(sug, dict) else {}
+        play_name = str(sug.get("play_name") or "").strip()
+        bet_amount = sug.get("amount")
+        if play_name and bet_amount:
+            chips: List[str] = []
+            reason = str(sug.get("reason") or "").strip()
+            if reason:
+                chips.append(reason)
+            if sug.get("expected_net") is not None:
+                try:
+                    chips.append(f"期望净收益 {float(sug['expected_net']):+.0f} 魔力")
+                except (TypeError, ValueError):
+                    pass
+            chips_html = "".join(
+                '<span style="padding:2px 9px;border-radius:8px;font-size:12px;'
+                'background:rgba(128,128,128,.14);color:inherit">'
+                + esc(c)
+                + "</span>"
+                for c in chips
+            )
+            suggestion_html = (
+                '<div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap">'
+                f'<span style="font-size:24px;font-weight:700;line-height:1.2">'
+                f"{esc(play_name)}</span>"
+                f'<span style="font-size:14px;opacity:.8">{esc(str(bet_amount))} 魔力</span>'
+                "</div>"
+                f'<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">'
+                f"{chips_html}</div>"
+                '<div style="font-size:12px;opacity:.7;margin-top:8px">'
+                "遗漏 ≠ 会出：骰子每局独立，久未开并不代表更容易开。</div>"
+            )
+        else:
+            notice = str(
+                last.get("notice") or self._last_error or "本轮还没有执行记录"
+            )
+            suggestion_html = (
+                '<div style="font-size:13px;line-height:1.7;opacity:.85">'
+                f"{esc(notice)}</div>"
+            )
+
+        # ---- 风险声明：默认折叠，把首屏留给决策信息 ----
+        risk_text = (
+            f"{summary.get('disclaimer') or ''}\n\n{summary.get('ban_note') or ''}"
+        ).strip()
+        risk_html = (
+            "<details>"
+            '<summary style="cursor:pointer;font-size:13px;opacity:.85">'
+            "展开风险声明</summary>"
+            '<div style="font-size:12px;line-height:1.8;opacity:.8;max-width:68ch;'
+            'margin-top:8px;white-space:pre-wrap">'
+            f"{esc(risk_text)}</div></details>"
+        )
+
+        stat_meta = (
+            f"样本 {int(summary.get('sample_size') or 0)} 期 · "
+            f"{str(summary.get('sample_hint') or '')}"
+        )
         elements = [
+            self._card("运行状态", [{"component": "VCardText", "html": status_html}]),
             self._card("账户", [{"component": "VCardText", "html": account_html}]),
             self._card(
                 "战绩（今日 / 本周 / 本月 / 年度）",
                 [{"component": "VCardText", "html": periods_html}],
             ),
-            self._card("最近一轮建议", [{"component": "VCardText", "text": notice}]),
+            self._card("本轮建议", [{"component": "VCardText", "html": suggestion_html}]),
             self._card("逐把开奖结果", [{"component": "VCardText", "html": recent_html}]),
             self._card(
-                f"命中统计（样本 {int(summary.get('sample_size') or 0)} 期 · "
-                f"{esc(str(summary.get('sample_hint') or ''))}）",
-                [{"component": "VCardText", "html": stat_table}],
+                "命中统计",
+                [
+                    {"component": "VCardText", "text": stat_meta},
+                    {"component": "VCardText", "html": stat_table},
+                ],
             ),
             self._card(
-                "返还率对照（这张表才是决策依据）",
-                [{"component": "VCardText", "html": rate_table}],
-            ),
-            self._card(
-                "风险声明",
+                "返还率对照",
                 [
                     {
                         "component": "VCardText",
-                        "text": f"{summary.get('disclaimer') or ''}\n\n{summary.get('ban_note') or ''}",
-                    }
+                        "text": "决策依据：返还率 < 100% 即长期负期望。",
+                    },
+                    {"component": "VCardText", "html": rate_table},
                 ],
             ),
+            self._card("风险声明", [{"component": "VCardText", "html": risk_html}]),
         ]
         return elements
 
@@ -2148,13 +2272,25 @@ class Sbzbjz(_PluginBase):
         return ordered
 
     def _settle_pending(self, store=None, client=None) -> int:
-        """结算已下注但还没开奖的帖子。只认解析器给出的硬结果。"""
+        """结算已下注但还没开奖的帖子。
+
+        两条路径，先确定性、后网络：
+
+        1. :meth:`_settle_by_history`：直接拿**已采集到的开奖结果**判定输赢。
+           结果一旦落盘就不会再变，且不需要网络，是主路径。
+        2. 帖子里的「评分总和」：补充那些开奖结果还没采到、但帖子里已经
+           打了分的注。
+
+        旧版只有第 2 条路。站点对输的注不写评分（或不写负数评分）时，
+        这些注就永远停在「待开奖」、战绩恒为 0——这正是 72 笔下注 0 胜 0 负的根因。
+        """
         store = store if store is not None else self._store
         client = client if client is not None else self._client
         if store is None or client is None:
-            return
+            return 0
         username = str((store.profile() or {}).get("username") or "")
-        settled = 0
+        # 主路径：按开奖结果离线判定（含早先被「放弃网络轮询」的积压注）。
+        settled = self._settle_by_history(store)
         for item in store.pending_settle():
             tid = int(item.get("tid") or 0)
             if tid <= 0:
@@ -2247,6 +2383,75 @@ class Sbzbjz(_PluginBase):
             # 只在真正中奖时推一条；输的那局静默，避免每局都响一次。
             if result[0] == "win":
                 self._notify_win(item, result[1], store=store)
+        return settled
+
+    def _settle_by_history(self, store=None) -> int:
+        """按**已采集到的开奖结果**直接判定输赢，不依赖站点评分。
+
+        原理：每帖 tid 的开奖结果（``roll`` → ``play``）是插件自己从板块列表
+        解析后落盘的，一帖就是一期，结果一旦产生不会再变。所以「押什么、开了
+        什么」可以直接比出来：命中按站点官方赔率（``dice.PAYOUT``，含本金口径）
+        给净收益，未命中就是亏掉本金。
+
+        这条路径不发任何网络请求，因此也覆盖早先被 ``settle_give_up`` 标记
+        放弃网络轮询的积压注——否则它们会永远停在「待开奖」，战绩永远为 0。
+
+        Args:
+            store: 账本。
+
+        Returns:
+            本次结算的笔数。
+        """
+        if store is None:
+            return 0
+        try:
+            history = store.history()
+        except Exception:
+            return 0
+        drawn: dict[int, str] = {}
+        for rec in history or []:
+            try:
+                tid = int(rec.get("tid") or 0)
+            except (TypeError, ValueError):
+                continue
+            play = str(rec.get("play") or "")
+            if tid > 0 and play:
+                drawn[tid] = play
+        if not drawn:
+            return 0
+        # 老账里可能存的是中文玩法（「豹子」「顺子」），统一成 dice 的键再比。
+        alias = {"豹子": dice.BAOZI, "顺子": dice.SHUNZI, "大": "da", "小": "xiao"}
+        settled = 0
+        for item in store.pending_settle(include_give_up=True):
+            tid = int(item.get("tid") or 0)
+            if tid <= 0:
+                continue
+            actual = drawn.get(tid)
+            if actual is None:
+                # 这一期开奖结果还没采到，留给帖子评分路径/下一轮。
+                continue
+            play = str(item.get("play") or "").strip()
+            play = alias.get(play, play)
+            amount = int(item.get("bet") or 0)
+            if play not in dice.PAYOUT or amount <= 0:
+                continue
+            if play == actual:
+                net = int(round(amount * (dice.PAYOUT[play] - 1.0)))
+                result = "win"
+            else:
+                net = -amount
+                result = "lose"
+            store.record_settle(tid, result, net)
+            settled += 1
+            self._log(
+                "info",
+                f"帖子 {tid} 已按开奖结果结算：押 {play} 开 {actual} → "
+                f"{'赢' if result == 'win' else '输'} {net:+d} 魔力",
+            )
+            if result == "win":
+                self._notify_win(item, net, store=store)
+        if settled:
+            self._log("info", f"按开奖结果结算 {settled} 笔")
         return settled
 
     def _log_settle_probe(self, tid: int, raw: str, bet_text: str) -> None:

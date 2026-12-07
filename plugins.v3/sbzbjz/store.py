@@ -274,7 +274,7 @@ class Store:
         keep.update(pinned)
         self._state["threads"] = keep
 
-    def pending_settle(self) -> list[dict[str, Any]]:
+    def pending_settle(self, include_give_up: bool = False) -> list[dict[str, Any]]:
         """已下注但未结算的帖子，用于轮询开奖。
 
         排序规则：**新下的注优先**（按 ``bet_at`` 倒序）。
@@ -282,14 +282,20 @@ class Store:
         旧写法按插入顺序返回（最老的在最前），一旦最早那批下注所在的帖子
         再也抓不到开奖楼层，每轮只在它们身上超时、永远轮不到新注，战绩就
         永远停在 0。改成「新的优先」，保证新注能及时结算；已标记
-        ``settle_give_up``（多次失败/账龄过长放弃）的注不再返回，避免永久
-        霸占每轮有限的结算批次。
+        ``settle_give_up``（多次失败/账龄过长放弃）的注默认不再返回，避免
+        永久霸占每轮有限的结算批次。
+
+        Args:
+            include_give_up: 为 True 时连「已放弃网络轮询」的注也返回。
+                给「按开奖结果离线结算」用——那条路不发请求、不占网络预算，
+                只有把它也覆盖到，早先被判放弃的积压注才不会永远停在待开奖。
         """
         with self._lock:
             items = [
                 dict(v)
                 for v in self._state["threads"].values()
-                if v.get("status") == ST_SUBMITTED and not v.get("settle_give_up")
+                if v.get("status") == ST_SUBMITTED
+                and (include_give_up or not v.get("settle_give_up"))
             ]
             items.sort(
                 key=lambda v: str(

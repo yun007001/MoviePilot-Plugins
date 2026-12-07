@@ -1368,6 +1368,54 @@ class TestCatchupAndLayout(unittest.TestCase):
         self.assertIn("text-align:left", html)
 
 
+class TestSettleByHistory(unittest.TestCase):
+    """结算主路径：按已采集的开奖结果离线判定输赢。
+
+    旧版只认帖子里的「评分总和」，站点对输的注不写评分时永远判不出结果——
+    72 笔下注 0 胜 0 负、全部「待开奖」就是这么来的。这里锁住新路径。
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = store.Store(self._tmp.name)
+        self.store.load()
+        self.plugin = sbzbjz.Sbzbjz()
+        self.plugin._store = self.store
+        self.plugin._notify = False
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_lose_settles_when_draw_differs(self) -> None:
+        self.store.record_bet(101, dice.BAOZI, 1000, bet_text="豹子 1000")
+        self.store.add_history(101, (1, 2, 3), dice.SHUNZI)
+        settled = self.plugin._settle_by_history(self.store)
+        self.assertEqual(settled, 1)
+        self.assertEqual(self.store.thread_status(101), store.ST_SETTLED)
+        day = self.store.day_snapshot()
+        self.assertEqual(day["losses"], 1)
+        self.assertEqual(day["profit"], -1000)
+
+    def test_win_settles_with_official_payout(self) -> None:
+        self.store.record_bet(102, dice.BAOZI, 1000, bet_text="豹子 1000")
+        self.store.add_history(102, (6, 6, 6), dice.BAOZI)
+        self.plugin._settle_by_history(self.store)
+        day = self.store.day_snapshot()
+        self.assertEqual(day["wins"], 1)
+        # 豹子赔率 33（含本金口径）→ 净收益 = 1000 * (33 - 1)
+        self.assertEqual(day["profit"], 32000)
+
+    def test_give_up_bets_still_settle_offline(self) -> None:
+        """已被判「放弃网络轮询」的积压注，也要能被离线结算清掉。"""
+        self.store.record_bet(103, dice.BAOZI, 500, bet_text="豹子 500")
+        self.store.record_settle_attempt(103, limit=1)  # 达到上限 → settle_give_up
+        self.store.add_history(103, (1, 2, 4), dice.SHUNZI)
+        self.assertEqual(self.store.pending_settle(), [])
+        settled = self.plugin._settle_by_history(self.store)
+        self.assertEqual(settled, 1)
+        self.assertEqual(self.store.day_snapshot()["profit"], -500)
+
+
 class TestStoreNullSafety(unittest.TestCase):
     """轮次进行中保存配置会置空 self._store，不能因此崩溃（曾触发 'NoneType'.thread_status）。"""
 
