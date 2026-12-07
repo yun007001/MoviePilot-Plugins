@@ -56,7 +56,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.37"
+__version__ = "0.2.38"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -1620,10 +1620,28 @@ class Sbzbjz(_PluginBase):
         today = periods.get("today") or {}
         today_bets = int(today.get("bets") or 0)
         today_profit = int(today.get("profit") or 0)
+        # 止损/止盈是「软风控」：不整轮停，只是不下注——采集开奖与结算照常。
+        # 状态条必须把这件事说清楚，否则用户看到「运行中」却没新下注会以为卡死。
+        _stop_loss = int(getattr(self, "_stop_loss", 0) or 0)
+        _take_profit = int(getattr(self, "_take_profit", 0) or 0)
+        stop_loss_hit = _stop_loss > 0 and today_profit <= -abs(_stop_loss)
+        take_profit_hit = _take_profit > 0 and today_profit >= abs(_take_profit)
         if not self._enabled:
             pill_bg, pill_fg, pill_txt = "rgba(128,128,128,.18)", "#616161", "未启用"
         elif halted:
             pill_bg, pill_fg, pill_txt = "rgba(239,108,0,.16)", "#ef6c00", "当日已停止"
+        elif stop_loss_hit:
+            pill_bg, pill_fg, pill_txt = (
+                "rgba(239,108,0,.16)",
+                "#ef6c00",
+                "止损中·只采集不下注",
+            )
+        elif take_profit_hit:
+            pill_bg, pill_fg, pill_txt = (
+                "rgba(239,108,0,.16)",
+                "#ef6c00",
+                "止盈中·只采集不下注",
+            )
         elif last_err:
             pill_bg, pill_fg, pill_txt = "rgba(239,108,0,.16)", "#ef6c00", "运行中（最近有报错）"
         else:
@@ -1659,6 +1677,16 @@ class Sbzbjz(_PluginBase):
             status_html += (
                 '<div style="margin-top:8px;font-size:12px;color:#ef6c00">'
                 f"停盘原因：{esc(halt_reason)}</div>"
+            )
+        elif stop_loss_hit or take_profit_hit:
+            status_html += (
+                '<div style="margin-top:8px;font-size:12px;color:#ef6c00">'
+                + (
+                    "已触及当日止损线，本轮起只采集开奖与结算、不再下注（次日自动恢复）。"
+                    if stop_loss_hit
+                    else "已触及当日止盈线，本轮起只采集开奖与结算、不再下注（次日自动恢复）。"
+                )
+                + "</div>"
             )
         elif last_err:
             status_html += (
@@ -2846,15 +2874,33 @@ class Sbzbjz(_PluginBase):
             # 先刷新用户名/魔力值（10 分钟内不重复抓），失败只跳过
             self._refresh_profile(store=store, client=client)
 
-            ok, reason = store.check_risk(
+            # 风控拆分（关键修复）：不能再用「check_risk 不过就整轮结束」。
+            #  - 硬停：停盘（Cookie 失效 / 配额耗尽）或当日请求数已用尽——继续
+            #    扫描/结算只会失败或白耗额度，整轮结束。
+            #  - 软风控：止损 / 止盈 / 下注次数上限 / 投入上限——**只停「下注」**，
+            #    扫描采集开奖、结算必须照常。旧版对任何 check_risk 失败都 return，
+            #    导致「止损一触发 → 整轮 skip → 连开奖都不采集、不结算」，历史卡
+            #    在最后扫描时刻、待开奖永远清不掉（真机故障：数据停在 13:12）。
+            # auto_recover_halt 已在上方清掉「连续失败」软停盘，此刻仍 halted 的
+            # 只剩 Cookie 失效 / 配额耗尽这类硬故障。
+            day_block = (store.summary() or {}).get("day") or {}
+            bet_ok, bet_reason = store.check_risk(
                 max_bets_per_day=self._max_bets_per_day,
                 max_stake_per_day=self._max_stake_per_day,
                 stop_loss=self._stop_loss,
                 take_profit=self._take_profit,
                 max_requests_per_day=self._max_requests_per_day,
             )
-            if not ok:
-                return self._finish(out, False, reason)
+            hard_stop = bool(day_block.get("halted")) or (
+                "请求数已达上限" in str(bet_reason)
+            )
+            if hard_stop:
+                return self._finish(out, False, str(bet_reason) or "当日已停止")
+            out["bet_allowed"] = bool(bet_ok)
+            out["bet_block_reason"] = "" if bet_ok else str(bet_reason)
+            if not bet_ok:
+                # 不 return：继续扫描采开奖 + 结算，只是本轮不下注。
+                self._log("info", f"本轮只采集与结算、不下注：{bet_reason}")
 
             fail_before = int(store.summary().get("consecutive_failures") or 0)
             out["settled"] = self._settle_pending(store=store, client=client)

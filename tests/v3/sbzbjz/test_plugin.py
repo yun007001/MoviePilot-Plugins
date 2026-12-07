@@ -442,6 +442,17 @@ class TestStore(unittest.TestCase):
         history = self.store.history()
         self.assertEqual([h["tid"] for h in history], [2, 1])
 
+    def test_history_sorted_by_draw_time_desc(self) -> None:
+        # 真机现象：历史按「扫描到该帖的先后」插入，而扫描是随机打乱的，导致
+        # 「13:01 排在 13:12 前面」。history() 必须按开奖时间倒序返回，否则页面
+        # 「逐把开奖结果」顺序错乱，且依赖顺序的遗漏(current_miss)也会算错。
+        self.store.add_history(86610, (2, 2, 4), dice.OTHER, at="2026-12-07 13:01:31")
+        self.store.add_history(86608, (1, 2, 4), dice.OTHER, at="2026-12-07 12:39:28")
+        self.store.add_history(86607, (1, 1, 5), dice.OTHER, at="2026-12-07 12:28:37")
+        self.store.add_history(86611, (1, 2, 6), dice.SHUNZI, at="2026-12-07 13:12:43")
+        order = [h["tid"] for h in self.store.history()]
+        self.assertEqual(order, [86611, 86610, 86608, 86607])
+
     def test_status_transitions(self) -> None:
         ok, reason = self.store.check_risk(max_bets_per_day=1)
         self.assertTrue(ok, reason)
@@ -871,6 +882,23 @@ class TestPlugin(unittest.TestCase):
         self.assertEqual(len(self.store.history()), 1)
         self.assertEqual(self.client.replies, [])
         self.assertEqual(second["new_records"], 0)
+
+    def test_stop_loss_only_blocks_betting_not_scan(self) -> None:
+        # 关键修复：止损触发只停「下注」，绝不能把「采集开奖 + 结算」也整轮 skip。
+        # 旧版 check_risk 一失败就 _finish，真机表现为「止损后数据停在 13:12、
+        # 两个小时没有新开奖」。本版应：扫描/采集照常，只是本轮不下注。
+        self.plugin._stop_loss = 1000
+        self.store.roll_day()  # 先把 day.date 落到今天，否则 _run_round 开头的 roll_day 会清零
+        self.store.record_bet(1, dice.SHUNZI, 500)
+        self.store.record_settle(1, "lose", -5000)  # 今日盈亏 -5000，已破止损线
+        out = self.plugin._run_round("test")
+        self.assertTrue(out["ok"], out["message"])
+        # 扫描与采集照常进行
+        self.assertGreaterEqual(out["scanned"], 1)
+        self.assertEqual(out["new_records"], 1)
+        # 但本轮明确不允许下注
+        self.assertFalse(out.get("bet_allowed", True))
+        self.assertEqual(self.client.replies, [])
 
     def test_run_round_bets_when_suggested_and_cookie_present(self) -> None:
         # 建议即下注：只要策略给出建议、读得到 Cookie、且本轮有「尚未开奖」的

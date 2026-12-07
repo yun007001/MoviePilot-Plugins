@@ -397,9 +397,27 @@ class Store:
             return True
 
     def history(self) -> list[dict[str, Any]]:
-        """返回历史开奖副本，最新在前（直接喂给 ``strategy.compute_stats``）。"""
+        """返回历史开奖副本，**按开奖时间倒序**（最新在前）。
+
+        为什么不直接返回存储顺序：``history`` 是按「扫描到该帖的先后」插入的，
+        而扫描是**随机打乱**的（降低被识别为脚本），所以存储顺序 ≠ 时间顺序，
+        页面「逐把开奖结果」会出现「13:01 排在 13:12 前面」这种错乱；更严重的
+        是 ``strategy.compute_stats`` 依赖「最新在前」来算遗漏（current_miss），
+        顺序一乱，遗漏/命中率都会算错。这里统一按 ``at``（开奖时间，缺失时退
+        回 ``ts`` 采集时间）倒序返回，一处修正、所有调用方受益。
+        """
         with self._lock:
-            return [dict(r) for r in self._state["history"]]
+            rows = [dict(r) for r in self._state["history"]]
+        far = datetime.min.replace(tzinfo=CN_TZ)
+
+        def _key(row: dict[str, Any]) -> datetime:
+            return (
+                self._parse_ts(row.get("at") or row.get("time") or row.get("ts") or "")
+                or far
+            )
+
+        rows.sort(key=_key, reverse=True)
+        return rows
 
     # -- 计数与风控 ---------------------------------------------------------
 
