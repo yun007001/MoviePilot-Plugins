@@ -505,6 +505,32 @@ class TestStore(unittest.TestCase):
         ok, _reason = self.store.check_risk()
         self.assertFalse(ok)
 
+    def test_pending_settle_newest_first_and_skips_giveup(self) -> None:
+        # 新注优先：按 bet_at 倒序，避免老帖永久霸占有限的结算批次
+        self.store.record_bet(1, dice.SHUNZI, 500)
+        self.store.record_bet(2, dice.SHUNZI, 500)
+        self.store.record_bet(3, dice.SHUNZI, 500)
+        self.store.upsert_thread(1, bet_at="2026-12-06T10:00:00+08:00")
+        self.store.upsert_thread(2, bet_at="2026-12-06T11:00:00+08:00")
+        self.store.upsert_thread(3, bet_at="2026-12-06T12:00:00+08:00")
+        self.assertEqual([x["tid"] for x in self.store.pending_settle()], [3, 2, 1])
+        # 标记放弃后不再出现在待结算队列
+        self.assertTrue(self.store.record_settle_attempt(3, limit=1))
+        self.assertEqual([x["tid"] for x in self.store.pending_settle()], [2, 1])
+
+    def test_record_settle_attempt_gives_up_on_limit_or_age(self) -> None:
+        self.store.record_bet(50, dice.BAOZI, 500)
+        self.store.upsert_thread(50, bet_at=datetime.now(store.CN_TZ).isoformat())
+        # 次数未到、账龄很短 -> 不放弃
+        self.assertFalse(self.store.record_settle_attempt(50, limit=3, max_age_hours=12))
+        self.assertFalse(self.store.record_settle_attempt(50, limit=3, max_age_hours=12))
+        # 第三次达到上限 -> 放弃
+        self.assertTrue(self.store.record_settle_attempt(50, limit=3, max_age_hours=12))
+        # 账龄超过 12 小时的老注 -> 一次就放弃
+        self.store.record_bet(51, dice.BAOZI, 500)
+        self.store.upsert_thread(51, bet_at="2026-01-01T00:00:00+08:00")
+        self.assertTrue(self.store.record_settle_attempt(51, limit=99, max_age_hours=12))
+
     def test_failures_and_roll_day(self) -> None:
         self.store.record_error("失败一次")
         self.assertEqual(self.store.summary()["consecutive_failures"], 1)

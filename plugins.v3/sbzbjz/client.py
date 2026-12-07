@@ -381,6 +381,7 @@ class SkyClient:
         url: str,
         data: bytes | None,
         referer: str | None,
+        timeout: float | None = None,
     ) -> Response:
         started = time.monotonic()
         req = urllib.request.Request(url, data=data, method=method)
@@ -389,7 +390,7 @@ class SkyClient:
         if data is not None and "Content-Type" not in req.headers:
             req.add_header("Content-Type", "application/x-www-form-urlencoded")
 
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
             raw = resp.read()
             charset = self._charset_of(resp.headers)
             status = int(getattr(resp, "status", 200) or 200)
@@ -410,8 +411,15 @@ class SkyClient:
         params: Mapping[str, Any] | None = None,
         data: Mapping[str, Any] | None = None,
         referer: str | None = None,
+        timeout: float | None = None,
+        max_retry: int | None = None,
     ) -> Response:
         """发一个请求，带限速、重试、配额与脱敏日志。
+
+        Args:
+            timeout: 覆盖本次请求的超时（秒）；``None`` 用客户端默认。
+                结算等「宁可不等待也别拖垮整轮」的抓取会传入更短的值。
+            max_retry: 覆盖本次请求的最大重试次数；``None`` 用客户端默认。
 
         Raises:
             QuotaExceeded: 当日配额用尽。
@@ -431,10 +439,12 @@ class SkyClient:
         self._consume_quota()
         self._throttle.wait()
 
+        tries = self.max_retry if max_retry is None else max(0, int(max_retry))
+        req_timeout = self.timeout if timeout is None else max(1.0, float(timeout))
         last_error: Exception | None = None
-        for attempt in range(self.max_retry + 1):
+        for attempt in range(tries + 1):
             try:
-                resp = self._open_once(method, url, body, referer)
+                resp = self._open_once(method, url, body, referer, timeout=req_timeout)
                 if self._on_request:
                     try:
                         self._on_request(url, resp.status, resp.elapsed)
@@ -474,14 +484,14 @@ class SkyClient:
                 last_error = NetworkError(f"网络异常：{mask(exc, limit=200)}")
                 self._log("warning", f"{method} {mask(url, limit=200)} 网络异常：{mask(exc, limit=200)}")
 
-            if attempt >= self.max_retry:
+            if attempt >= tries:
                 break
             backoff = DEFAULT_RETRY_BASE * (2 ** attempt)
             self._log("info", f"第 {attempt + 1} 次失败，{backoff:.0f} 秒后重试")
             self._sleeper(backoff)
 
         raise NetworkError(
-            f"重试 {self.max_retry} 次仍失败：{last_error or '未知错误'}"
+            f"重试 {tries} 次仍失败：{last_error or '未知错误'}"
         )
 
     def get(self, path: str, **kwargs: Any) -> str:
@@ -517,11 +527,16 @@ class SkyClient:
         *,
         forumid: int = 71,
         path: str = "forums.php",
+        timeout: float | None = None,
+        max_retry: int | None = None,
     ) -> str:
         """抓帖子详情页。HDSky 是 NexusPHP，帖子键是 ``topicid`` 而非 ``tid``。
 
         注意页码：NexusPHP 的 ``page=0`` 才是**第一页**（列表里显示为「1」），
         ``page=1`` 是第二页。首楼（开奖播报/评分）在第一页，所以默认取 0。
+
+        ``timeout`` / ``max_retry`` 可覆盖本次抓取的超时与重试次数——结算时
+        传入更短的值，避免某个卡死的老帖把整轮请求拖垮。
         """
         return self.get(
             path,
@@ -534,6 +549,8 @@ class SkyClient:
             referer=(
                 f"{self.base_url}/forums.php?action=viewforum&forumid={int(forumid)}"
             ),
+            timeout=timeout,
+            max_retry=max_retry,
         )
 
     def fetch_reply_page(

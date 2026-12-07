@@ -275,13 +275,73 @@ class Store:
         self._state["threads"] = keep
 
     def pending_settle(self) -> list[dict[str, Any]]:
-        """已下注但未结算的帖子，用于轮询开奖。"""
+        """已下注但未结算的帖子，用于轮询开奖。
+
+        排序规则：**新下的注优先**（按 ``bet_at`` 倒序）。
+
+        旧写法按插入顺序返回（最老的在最前），一旦最早那批下注所在的帖子
+        再也抓不到开奖楼层，每轮只在它们身上超时、永远轮不到新注，战绩就
+        永远停在 0。改成「新的优先」，保证新注能及时结算；已标记
+        ``settle_give_up``（多次失败/账龄过长放弃）的注不再返回，避免永久
+        霸占每轮有限的结算批次。
+        """
         with self._lock:
-            return [
+            items = [
                 dict(v)
                 for v in self._state["threads"].values()
-                if v.get("status") == ST_SUBMITTED
+                if v.get("status") == ST_SUBMITTED and not v.get("settle_give_up")
             ]
+            items.sort(
+                key=lambda v: str(
+                    v.get("bet_at") or v.get("updated_at") or v.get("created_at") or ""
+                ),
+                reverse=True,
+            )
+            return items
+
+    def record_settle_attempt(
+        self, tid: int, limit: int = 20, max_age_hours: float = 12.0
+    ) -> bool:
+        """记录一次结算尝试；达到尝试上限或账龄过长则标记「放弃结算」。
+
+        Args:
+            tid: 帖子 id。
+            limit: 最多尝试多少次后放弃。
+            max_age_hours: 该笔下注超过多少小时仍未结算就放弃（开奖早已发生、
+                帖子早已锁定，再抓也是白发请求，不如让位给新注）。
+
+        Returns:
+            是否本次触发了放弃（True 表示以后不再尝试这个 tid）。
+
+        说明：新下的注要等开奖（十几分钟内），这段时间反复抓不到结算是正常的，
+        不能因此放弃，所以「账龄」判据只会淘汰隔了十几小时还结算不了的老注。
+        """
+        with self._lock:
+            key = str(tid)
+            item = self._state["threads"].get(key)
+            if not item:
+                return False
+            n = int(item.get("settle_attempts") or 0) + 1
+            item["settle_attempts"] = n
+            item["settle_last_try"] = _now_iso()
+            item["updated_at"] = _now_iso()
+            give_up = n >= max(1, int(limit))
+            if not give_up:
+                bet_at = item.get("bet_at") or item.get("created_at")
+                if bet_at:
+                    try:
+                        dt = datetime.fromisoformat(str(bet_at))
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=CN_TZ)
+                        age_hours = (datetime.now(CN_TZ) - dt).total_seconds() / 3600.0
+                        if age_hours >= float(max_age_hours):
+                            give_up = True
+                    except (ValueError, TypeError):
+                        pass
+            if give_up:
+                item["settle_give_up"] = True
+            self._state["threads"][key] = item
+            return give_up
 
     # -- 历史开奖 -----------------------------------------------------------
 

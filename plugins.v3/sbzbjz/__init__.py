@@ -56,7 +56,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.28"
+__version__ = "0.2.29"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -176,6 +176,17 @@ SETTLE_MAX_EXTRA_PAGES = 3
 #: 一次全补会瞬间发出几十个请求，触发站点配额或风控；
 #: 分两三轮补完更稳，也不影响正确性（帖子开奖后不会变）。
 SETTLE_MAX_PER_ROUND = 6
+
+#: 结算抓取的超时/重试（比主流程更短更克制）。
+#: 主流程单请求 20 秒 × 最多 5 次重试，一个卡死的老帖能耗掉 ~130 秒并拖垮整轮；
+#: 结算只需要「能抓到就抓、抓不到就下一轮」，用短超时+少重试即可，抓不到
+#: 也不会污染「连续失败」停盘计数。
+SETTLE_FETCH_TIMEOUT = 12.0
+SETTLE_FETCH_RETRY = 1
+
+#: 同一笔下注最多补结算多少次；超过就放弃（配合 store.record_settle_attempt
+#: 的账龄判据：隔了十几小时还结算不了的老注会被直接放弃，让位给新注）。
+SETTLE_GIVE_UP_AFTER = 20
 
 
 def _now() -> datetime:
@@ -2163,12 +2174,28 @@ class Sbzbjz(_PluginBase):
                 amount = int(item.get("bet") or 0)
                 bet_text = f"{play} {amount}".strip() if play else ""
             try:
-                raw = client.fetch_thread(tid, forumid=self._forumids[0])
+                raw = client.fetch_thread(
+                    tid,
+                    forumid=self._forumids[0],
+                    timeout=SETTLE_FETCH_TIMEOUT,
+                    max_retry=SETTLE_FETCH_RETRY,
+                )
             except (AuthError, QuotaExceeded):
                 raise
             except Exception as exc:
-                store.record_error(f"结算轮询失败 tid={tid}: {exc}")
-                self._log("warning", f"帖子 {tid} 结算轮询失败：{exc}")
+                # 关键：结算抓取超时/网络抖动**绝不能**计入「连续失败」停盘计数。
+                # 旧版正是在这里调用 record_error，把这类瞬时网络故障当成解析
+                # 失败不断累加，最终触发 halt_day（「连续失败 N 次，当日已停止」），
+                # 而停盘时结算又整个不跑——67 笔下注因此永远算不出输赢、战绩恒为 0。
+                # 现在只记录一次「结算尝试」，并在反复失败/账龄过长后放弃该注。
+                gave_up = store.record_settle_attempt(
+                    tid, SETTLE_GIVE_UP_AFTER
+                )
+                self._log(
+                    "warning",
+                    f"帖子 {tid} 结算轮询失败：{exc}"
+                    + ("，已放弃该注（不再重试）" if gave_up else ""),
+                )
                 continue
             result = parsers.extract_settle_for_bet(
                 raw, bet_text, self._settle_pattern, username=username
@@ -2186,7 +2213,11 @@ class Sbzbjz(_PluginBase):
                     tried += 1
                     try:
                         page_raw = client.fetch_thread(
-                            tid, page=page, forumid=self._forumids[0]
+                            tid,
+                            page=page,
+                            forumid=self._forumids[0],
+                            timeout=SETTLE_FETCH_TIMEOUT,
+                            max_retry=SETTLE_FETCH_RETRY,
                         )
                     except (AuthError, QuotaExceeded):
                         raise
@@ -2203,6 +2234,11 @@ class Sbzbjz(_PluginBase):
                 # 一直结算不了就把现场摊开：楼层数、评分出现几次、命中没有。
                 # 没有这行日志，下一轮还是只能靠猜「到底哪一步没对上」。
                 self._log_settle_probe(tid, probe_raw, bet_text)
+                # 抓到了页面但匹配不到评分，也算一次失败尝试；反复失败/账龄过长
+                # 就放弃该注，避免它每轮都占着批次却永远结算不了。
+                gave_up = store.record_settle_attempt(tid, SETTLE_GIVE_UP_AFTER)
+                if gave_up:
+                    self._log("warning", f"帖子 {tid} 多次匹配不到结算评分，已放弃该注")
                 continue
             # record_settle 内部会同步 day/totals 并把线程置为 ST_SETTLED
             store.record_settle(tid, result[0], result[1])
