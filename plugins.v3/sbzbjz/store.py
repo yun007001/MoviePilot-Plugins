@@ -480,14 +480,23 @@ class Store:
             stamp = str(when or _now_iso())
             day = self._state["day"]
             totals = self._state["totals"]
+            # 只有归属「今天」的结算才计入 day 块（今日盈亏/胜负）。补结算往日
+            # 积压注时若也写进 day，就会出现「今日 14 笔却输 55 笔、亏 3 万」这种
+            # 自相矛盾，并让「今日止损」被往日旧账错误触发、当天再也下不了注。
+            # totals 与流水照常累计（它们本就不分日）。
+            day_date = str(day.get("date") or "")
+            belongs_today = (not day_date) or stamp[:10] == day_date
             if result == "win":
-                day["wins"] += 1
                 totals["wins"] += 1
+                if belongs_today:
+                    day["wins"] += 1
             else:
-                day["losses"] += 1
                 totals["losses"] += 1
-            day["profit"] += int(amount)
+                if belongs_today:
+                    day["losses"] += 1
             totals["profit"] += int(amount)
+            if belongs_today:
+                day["profit"] += int(amount)
             self._append_ledger(
                 {
                     "kind": "settle",
@@ -632,9 +641,15 @@ class Store:
                 return False, f"当日投入魔力已达上限 {max_stake_per_day} 点"
             if max_requests_per_day > 0 and day["requests"] >= max_requests_per_day:
                 return False, f"当日请求数已达上限 {max_requests_per_day} 次"
-            if stop_loss > 0 and day["profit"] <= -abs(stop_loss):
+            # 止损/止盈必须看「今日真实盈亏」——用流水按归日分桶的 period_stats，
+            # 不能用 day["profit"]：day 块会被补结算的往日旧账污染（真机出现过
+            # 「今日 14 笔却亏 30136」，把当日止损顶爆，导致当天再也下不了注）。
+            today_profit = int(
+                ((self.period_stats().get("today") or {}).get("profit")) or 0
+            )
+            if stop_loss > 0 and today_profit <= -abs(stop_loss):
                 return False, f"当日亏损已达止损线 {-abs(stop_loss)} 魔力"
-            if take_profit > 0 and day["profit"] >= abs(take_profit):
+            if take_profit > 0 and today_profit >= abs(take_profit):
                 return False, f"当日盈利已达止盈线 {abs(take_profit)} 魔力"
             return True, ""
 
@@ -699,6 +714,40 @@ class Store:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=CN_TZ)
         return dt
+
+    def sync_day_from_ledger(self, now: datetime | None = None) -> None:
+        """用今日流水重算 ``day`` 块的 bets/staked/wins/losses/profit。
+
+        背景：0.2.38 之前 ``record_settle`` 会把补结算的**往日旧账**也写进 day，
+        于是出现「今日 14 笔却输 55 笔、亏 3 万」，并把「今日止损」错误顶爆。
+        修了写入侧后，历史已污染的数字不会自己变回来；这里以 ledger（按 ts 归属
+        某日）为准重算一遍，幂等。``requests`` / ``errors`` / ``halted`` 等纯
+        运行态字段保持不动（它们不在流水里）。
+        """
+        with self._lock:
+            day = self._state["day"]
+            date = str(day.get("date") or "") or today_str(now)
+            bets = staked = wins = losses = profit = 0
+            for entry in self._state.get("ledger") or []:
+                ts = self._parse_ts(entry.get("ts") or "")
+                if ts is None or ts.strftime("%Y-%m-%d") != date:
+                    continue
+                amount = int(entry.get("amount") or 0)
+                kind = entry.get("kind")
+                if kind == "bet":
+                    bets += 1
+                    staked += amount
+                elif kind == "settle":
+                    profit += amount
+                    if entry.get("result") == "win":
+                        wins += 1
+                    else:
+                        losses += 1
+            day["bets"] = bets
+            day["staked"] = staked
+            day["wins"] = wins
+            day["losses"] = losses
+            day["profit"] = profit
 
     def period_stats(self, now: datetime | None = None) -> dict[str, Any]:
         """按 今日 / 本周(周一起) / 本月 / 年度 汇总下注数与盈亏。

@@ -56,7 +56,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.38"
+__version__ = "0.2.39"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -1952,6 +1952,12 @@ class Sbzbjz(_PluginBase):
         except Exception as exc:
             return {"success": False, "message": f"离线结算失败：{exc}", "data": {}}
         try:
+            # 结算后重算 day 块：清掉历史遗留的「往日旧账污染」，让本次返回的
+            # totals 与今日盈亏立刻对上账。
+            store.sync_day_from_ledger()
+        except Exception as exc:
+            self._log("warning", f"同步今日统计失败：{exc}")
+        try:
             summ = store.summary() or {}
             after = int(summ.get("pending_settle") or 0)
             totals = dict(summ.get("totals") or {})
@@ -2852,6 +2858,13 @@ class Sbzbjz(_PluginBase):
                 self._log("info", "跨日：当日统计已重置")
                 if client.daily_count:
                     client.reset_daily()
+
+            # 用今日流水重算 day 块：清掉 0.2.38 之前「补结算往日旧账写进今日」
+            # 留下的污染值（否则今日盈亏会显示成几万、并把止损误顶爆）。
+            try:
+                store.sync_day_from_ledger()
+            except Exception as exc:
+                self._log("warning", f"同步今日统计失败：{exc}")
 
             # 自愈：旧版「连续失败」触发的停盘是持久化的，且旧版跨日不清它。
             # 只要失败计数已归零（说明本轮起不再有新增失败），就自动解除这种

@@ -480,6 +480,35 @@ class TestStore(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("测试停牌", reason)
 
+    def test_stop_loss_ignores_backfilled_old_settlement(self) -> None:
+        # 止损必须看「今日真实盈亏」。往日积压注补结算时，若把旧账也算进今天，
+        # 就会「今日只下几笔却巨亏几万」，把当日止损顶爆、当天再也下不了注。
+        self.store.roll_day()
+        self.store.record_bet(1, dice.SHUNZI, 600)
+        self.store.record_settle(1, "lose", -9000, when="2026-12-05T10:00:00+08:00")
+        self.assertEqual(self.store.day_snapshot()["profit"], 0)
+        ok, reason = self.store.check_risk(stop_loss=20000)
+        self.assertTrue(ok, reason)
+        # 今日真亏越过止损线才拦
+        self.store.record_bet(2, dice.SHUNZI, 600)
+        self.store.record_settle(2, "lose", -25000)
+        ok2, reason2 = self.store.check_risk(stop_loss=20000)
+        self.assertFalse(ok2)
+        self.assertIn("止损", reason2)
+
+    def test_sync_day_from_ledger_repairs_legacy_pollution(self) -> None:
+        # 0.2.38 之前补结算把旧账写进 day，遗留成「今日亏几万」；重算后应回到真值。
+        self.store.roll_day()
+        self.store.record_bet(1, dice.SHUNZI, 600)
+        self.store.record_settle(1, "lose", -600)
+        self.store._state["day"]["profit"] = -99999  # 模拟历史污染
+        self.store.sync_day_from_ledger()
+        day = self.store.day_snapshot()
+        self.assertEqual(day["profit"], -600)
+        self.assertEqual(day["bets"], 1)
+        self.assertEqual(day["staked"], 600)
+        self.assertEqual(day["losses"], 1)
+
     def test_clear_halt_resumes_and_resets_failures(self) -> None:
         # 停盘是持久化的，且只在次日 roll_day 自动恢复；clear_halt 提供当天恢复入口
         self.store.record_error("旧结算 bug 反复触发失败")
