@@ -56,7 +56,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.30"
+__version__ = "0.2.31"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -1784,6 +1784,13 @@ class Sbzbjz(_PluginBase):
                 "auth": "apikey",
                 "summary": "解除当日停止并触发一轮（清掉「连续失败」停盘态）",
             },
+            {
+                "path": "/settle",
+                "endpoint": self.api_settle,
+                "methods": ["POST"],
+                "auth": "apikey",
+                "summary": "立刻按已采集的开奖结果结算全部待开奖注（不发请求、不等轮次）",
+            },
         ]
 
     def api_status(self) -> Dict[str, Any]:
@@ -1859,6 +1866,40 @@ class Sbzbjz(_PluginBase):
             target=self._run_round, kwargs={"trigger": "resume"}, daemon=True
         ).start()
         return {"success": True, "message": "已解除当日停止并触发一轮", "data": {}}
+
+    def api_settle(self) -> Dict[str, Any]:
+        """立刻做一次「离线结算」，不等整轮扫描。
+
+        为什么需要它：结算原先排在整轮末尾，而一轮扫描在站点限流下可能跑
+        十几分钟（min_interval 10–30 秒），装完新版本后「待开奖」会长时间不动，
+        看起来就像没修好。这个接口只读已落盘的开奖结果，零网络请求，毫秒级返回。
+        """
+        store = self._store
+        if store is None:
+            return {"success": False, "message": "存储未就绪", "data": {}}
+        try:
+            before = int((store.summary() or {}).get("pending_settle") or 0)
+        except Exception:
+            before = -1
+        try:
+            settled = self._settle_by_history(store)
+        except Exception as exc:
+            return {"success": False, "message": f"离线结算失败：{exc}", "data": {}}
+        try:
+            after = int((store.summary() or {}).get("pending_settle") or 0)
+            totals = dict((store.summary() or {}).get("totals") or {})
+        except Exception:
+            after, totals = -1, {}
+        return {
+            "success": True,
+            "message": f"离线结算 {settled} 笔（待开奖 {before} → {after}）",
+            "data": {
+                "settled": settled,
+                "pending_before": before,
+                "pending_after": after,
+                "totals": totals,
+            },
+        }
 
     def _cron_tick(self) -> Dict[str, Any]:
         """定时回调：先过窗口闸门，不在开奖窗口就零请求直接返回。
@@ -2595,6 +2636,17 @@ class Sbzbjz(_PluginBase):
             # 这类硬故障仍保留人工干预（下面单独判断）。
             if store.auto_recover_halt():
                 self._log("info", "已自动解除「连续失败」停盘，恢复下注与结算")
+
+            # 每轮**开头**先做一次「离线结算」：只读已采集的开奖结果，零网络请求。
+            # 结算原先排在整轮末尾，而一轮扫描在站点限流下可能跑十几分钟，
+            # 「待开奖」会长时间不变，装完新版本看起来像没生效。提到开头后，
+            # 任何一轮启动（含定时/手动）都会先把已开奖的注结算掉。
+            try:
+                early = self._settle_by_history(store)
+                if early:
+                    out["settled"] = int(out.get("settled") or 0) + early
+            except Exception as exc:
+                self._log("warning", f"离线结算失败：{exc}")
 
             # 先刷新用户名/魔力值（10 分钟内不重复抓），失败只跳过
             self._refresh_profile(store=store, client=client)

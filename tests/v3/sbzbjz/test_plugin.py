@@ -830,7 +830,9 @@ class TestPlugin(unittest.TestCase):
         self.assertGreater(len(elements), 3)
         self.assertTrue(all(x["component"] == "VCard" for x in elements))
         paths = [item["path"] for item in self.plugin.get_api()]
-        self.assertEqual(paths, ["/status", "/history", "/stats", "/run", "/resume"])
+        self.assertEqual(
+            paths, ["/status", "/history", "/stats", "/run", "/resume", "/settle"]
+        )
         for item in self.plugin.get_api():
             self.assertIn(item["auth"], ("bear", "apikey"))
             self.assertNotEqual(item["auth"], "none")
@@ -1414,6 +1416,16 @@ class TestSettleByHistory(unittest.TestCase):
         settled = self.plugin._settle_by_history(self.store)
         self.assertEqual(settled, 1)
         self.assertEqual(self.store.day_snapshot()["profit"], -500)
+
+    def test_api_settle_reports_counts(self) -> None:
+        """手动结算接口应立刻返回「结算几笔、待开奖 before→after」。"""
+        self.store.record_bet(104, dice.BAOZI, 1000, bet_text="豹子 1000")
+        self.store.add_history(104, (1, 2, 3), dice.SHUNZI)
+        resp = self.plugin.api_settle()
+        self.assertTrue(resp["success"], resp.get("message"))
+        self.assertEqual(resp["data"]["settled"], 1)
+        self.assertEqual(resp["data"]["pending_before"], 1)
+        self.assertEqual(resp["data"]["pending_after"], 0)
 
 
 class TestStoreNullSafety(unittest.TestCase):
