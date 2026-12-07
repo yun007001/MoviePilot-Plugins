@@ -56,7 +56,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.31"
+__version__ = "0.2.32"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -1877,6 +1877,35 @@ class Sbzbjz(_PluginBase):
         store = self._store
         if store is None:
             return {"success": False, "message": "存储未就绪", "data": {}}
+        # 先留一份「结算前」的现场：待结算帖子的 tid、是否落在开奖历史里。
+        # 结算结果为 0 时，这些字段能立刻回答「是 tid 对不上，还是根本没开奖」。
+        drawn = self._drawn_map(store)
+        tids = sorted(drawn)
+        try:
+            pending_items = store.pending_settle(include_give_up=True)
+        except Exception:
+            pending_items = []
+        sample: list[dict[str, Any]] = []
+        matched = 0
+        for item in pending_items:
+            try:
+                tid = int(item.get("tid") or 0)
+            except (TypeError, ValueError):
+                continue
+            in_hist = tid in drawn
+            if in_hist:
+                matched += 1
+            if len(sample) < 40:
+                sample.append(
+                    {
+                        "tid": tid,
+                        "play": item.get("play"),
+                        "bet": item.get("bet"),
+                        "bet_at": item.get("bet_at"),
+                        "give_up": bool(item.get("settle_give_up")),
+                        "in_history": in_hist,
+                    }
+                )
         try:
             before = int((store.summary() or {}).get("pending_settle") or 0)
         except Exception:
@@ -1886,8 +1915,9 @@ class Sbzbjz(_PluginBase):
         except Exception as exc:
             return {"success": False, "message": f"离线结算失败：{exc}", "data": {}}
         try:
-            after = int((store.summary() or {}).get("pending_settle") or 0)
-            totals = dict((store.summary() or {}).get("totals") or {})
+            summ = store.summary() or {}
+            after = int(summ.get("pending_settle") or 0)
+            totals = dict(summ.get("totals") or {})
         except Exception:
             after, totals = -1, {}
         return {
@@ -1897,6 +1927,12 @@ class Sbzbjz(_PluginBase):
                 "settled": settled,
                 "pending_before": before,
                 "pending_after": after,
+                "pending_records": len(pending_items),
+                "pending_match_history": matched,
+                "history_count": len(drawn),
+                "history_tid_min": tids[0] if tids else None,
+                "history_tid_max": tids[-1] if tids else None,
+                "pending_sample": sample,
                 "totals": totals,
             },
         }
@@ -2445,19 +2481,7 @@ class Sbzbjz(_PluginBase):
         """
         if store is None:
             return 0
-        try:
-            history = store.history()
-        except Exception:
-            return 0
-        drawn: dict[int, str] = {}
-        for rec in history or []:
-            try:
-                tid = int(rec.get("tid") or 0)
-            except (TypeError, ValueError):
-                continue
-            play = str(rec.get("play") or "")
-            if tid > 0 and play:
-                drawn[tid] = play
+        drawn = self._drawn_map(store)
         if not drawn:
             return 0
         # 老账里可能存的是中文玩法（「豹子」「顺子」），统一成 dice 的键再比。
@@ -2494,6 +2518,24 @@ class Sbzbjz(_PluginBase):
         if settled:
             self._log("info", f"按开奖结果结算 {settled} 笔")
         return settled
+
+    @staticmethod
+    def _drawn_map(store) -> dict[int, str]:
+        """``tid -> 开奖玩法`` 的映射，取自已落盘的开奖历史。"""
+        try:
+            history = store.history()
+        except Exception:
+            return {}
+        drawn: dict[int, str] = {}
+        for rec in history or []:
+            try:
+                tid = int(rec.get("tid") or 0)
+            except (TypeError, ValueError):
+                continue
+            play = str(rec.get("play") or "")
+            if tid > 0 and play:
+                drawn[tid] = play
+        return drawn
 
     def _log_settle_probe(self, tid: int, raw: str, bet_text: str) -> None:
         """结算匹配不上时，每个帖子每进程只打一次探针，避免刷屏。"""
