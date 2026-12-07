@@ -56,7 +56,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.35"
+__version__ = "0.2.36"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -1613,6 +1613,7 @@ class Sbzbjz(_PluginBase):
         halted = bool(day_block.get("halted"))
         halt_reason = str(day_block.get("halt_reason") or "")
         pending_total = int(state.get("pending_settle") or 0)
+        unresolved_total = int(state.get("unresolved") or 0)
         last_err = str(state.get("last_error") or self._last_error or "")
         updated = str(state.get("updated_at") or "")
         upd_short = updated[11:16] if len(updated) >= 16 else (updated or "—")
@@ -1638,7 +1639,15 @@ class Sbzbjz(_PluginBase):
             '<span style="padding:3px 10px;border-radius:999px;font-size:12px;'
             'background:rgba(255,152,0,.16);color:#ef6c00">'
             f"待结算 {pending_total} 笔</span>"
-            '<span style="padding:3px 10px;border-radius:999px;font-size:12px;'
+            + (
+                '<span style="padding:3px 10px;border-radius:999px;font-size:12px;'
+                'background:rgba(128,128,128,.18);color:inherit;opacity:.85" '
+                'title="那段时间没有采集到开奖记录，这笔注等不到结果，已不计入待开奖">'
+                f"无法结算 {unresolved_total} 笔</span>"
+                if unresolved_total > 0
+                else ""
+            )
+            + '<span style="padding:3px 10px;border-radius:999px;font-size:12px;'
             'background:rgba(128,128,128,.14);color:inherit">'
             f"今日 {today_bets} 笔 · "
             f'<b style="color:{money_color(today_profit)}">'
@@ -2589,8 +2598,8 @@ class Sbzbjz(_PluginBase):
             # 而永远配不上，症状就是「几十笔永远待开奖」。
             if at is not None and play:
                 draws.append((at, play))
-        if not draws:
-            return 0
+        # 注意：这里**不能**因为 draws 为空就直接返回——历史为空时仍然要对「账龄
+        # 超过 24 小时」的注做「无法结算」标记，否则页面上的待开奖数会永远挂着。
         draws.sort(key=lambda x: x[0])
         alias = {"豹子": dice.BAOZI, "顺子": dice.SHUNZI}
         try:
@@ -2603,10 +2612,13 @@ class Sbzbjz(_PluginBase):
             return self._parse_ts_local(item.get("bet_at")) or far
 
         settled = 0
+        voided = 0
+        now = datetime.now(_CN_TZ)
         for item in sorted(pending, key=_bet_ts):
             bet_at = self._parse_ts_local(item.get("bet_at"))
             if bet_at is None:
                 continue
+            tid = int(item.get("tid") or 0)
             raw_play = str(item.get("play") or "").strip()
             play = alias.get(raw_play, raw_play)
             amount = int(item.get("bet") or 0)
@@ -2621,9 +2633,16 @@ class Sbzbjz(_PluginBase):
                 match = (idx, actual)
                 break
             if match is None:
+                # 账龄超过 24 小时还找不到对应开奖：那段时间的历史有缺口（插件停盘
+                # 或站点抽风时没采集到开奖），这笔注永远等不到结果。标成「无法结算」
+                # 从待开奖里摘出来，否则页面的待开奖数永远清不掉，看着像又出 bug。
+                age_hours = (now - bet_at).total_seconds() / 3600.0
+                if age_hours >= 24.0 and store.record_settle_void(
+                    tid, "超过 24 小时没有对应开奖记录（那段时间未采集到开奖）"
+                ):
+                    voided += 1
                 continue
             idx, actual = match
-            tid = int(item.get("tid") or 0)
             if play == actual:
                 net = int(round(amount * (dice.PAYOUT[play] - 1.0)))
                 result = "win"
@@ -2641,6 +2660,11 @@ class Sbzbjz(_PluginBase):
                 self._notify_win(item, net, store=store)
         if settled:
             self._log("info", f"按时间匹配结算 {settled} 笔")
+        if voided:
+            self._log(
+                "warning",
+                f"{voided} 笔下注超过 24 小时没有对应开奖记录，已标为无法结算",
+            )
         return settled
 
     def _settle_offline(self, store=None) -> int:

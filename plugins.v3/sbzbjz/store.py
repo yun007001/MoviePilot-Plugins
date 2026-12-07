@@ -295,6 +295,7 @@ class Store:
                 dict(v)
                 for v in self._state["threads"].values()
                 if v.get("status") == ST_SUBMITTED
+                and not v.get("settle_void")
                 and (include_give_up or not v.get("settle_give_up"))
             ]
             items.sort(
@@ -304,6 +305,29 @@ class Store:
                 reverse=True,
             )
             return items
+
+    def record_settle_void(self, tid: int, reason: str = "") -> bool:
+        """把一笔注标记为「缺开奖数据、无法结算」。
+
+        什么时候会出现：插件停盘/站点抽风那几个小时没采集到开奖，而恰好那几轮
+        下过注。这笔注的开奖结果在历史里根本不存在，再怎么等也等不到——继续挂在
+        「待开奖」里只会让页面的待开奖数永远清不掉，看起来像又出 bug。
+
+        注意：这里**不写流水、不改盈亏**，只是把它从「待结算」里摘出来并记个原因，
+        页面上单独显示为「无法结算 N 笔」，保持账目诚实。
+
+        Returns:
+            是否成功标记。
+        """
+        with self._lock:
+            item = self._state["threads"].get(str(tid))
+            if not item or item.get("status") != ST_SUBMITTED:
+                return False
+            item["settle_void"] = True
+            item["settle_void_reason"] = str(reason or "缺开奖数据")
+            item["settle_void_at"] = _now_iso()
+            item["updated_at"] = _now_iso()
+            return True
 
     def record_settle_attempt(
         self, tid: int, limit: int = 20, max_age_hours: float = 12.0
@@ -565,6 +589,11 @@ class Store:
                 "threads_total": len(threads),
                 "threads_by_status": by_status,
                 "pending_settle": len(self.pending_settle()),
+                "unresolved": sum(
+                    1
+                    for item in threads.values()
+                    if item.get("status") == ST_SUBMITTED and item.get("settle_void")
+                ),
                 "consecutive_failures": self._state["consecutive_failures"],
                 "last_error": self._state["last_error"],
                 "last_run_at": self._state["last_run_at"],

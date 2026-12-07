@@ -1444,6 +1444,24 @@ class TestSettleByHistory(unittest.TestCase):
         self.assertEqual(self.store.day_snapshot()["losses"], 1)
         self.assertEqual(self.store.day_snapshot()["profit"], -800)
 
+    def test_old_bet_without_draw_becomes_unresolved(self) -> None:
+        """账龄超过 24h 仍没有对应开奖的注，要标「无法结算」而不是永远挂着。
+
+        真机场景：插件停盘那几个小时没采集到开奖，那几轮下的注等不到结果。
+        这类注必须从「待开奖」里摘出去，否则页面的待开奖数永远清不掉。
+        关键约束：只摘出来，**不改盈亏、不写流水**。
+        """
+        self.store.record_bet(9003, dice.BAOZI, 700, bet_text="豹子 700")
+        self.store.upsert_thread(9003, bet_at="2026-12-01T10:00:00+08:00")
+        settled = self.plugin._settle_by_time(self.store)
+        self.assertEqual(settled, 0)
+        self.assertEqual(self.store.pending_settle(), [])
+        self.assertEqual(int(self.store.summary().get("unresolved") or 0), 1)
+        day = self.store.day_snapshot()
+        self.assertEqual(day["wins"], 0)
+        self.assertEqual(day["losses"], 0)
+        self.assertEqual(day["profit"], 0)
+
     def test_api_settle_reports_counts(self) -> None:
         """手动结算接口应立刻返回「结算几笔、待开奖 before→after」。"""
         self.store.record_bet(104, dice.BAOZI, 1000, bet_text="豹子 1000")
