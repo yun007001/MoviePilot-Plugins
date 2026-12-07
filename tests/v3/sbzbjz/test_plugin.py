@@ -1428,6 +1428,22 @@ class TestSettleByHistory(unittest.TestCase):
         self.assertEqual(self.store.thread_status(9001), store.ST_SETTLED)
         self.assertEqual(self.store.day_snapshot()["profit"], -1000)
 
+    def test_time_match_accepts_other_draw_as_loss(self) -> None:
+        """开了 other（既非顺子也非豹子）就必须判负，不能当「没有开奖」跳过。
+
+        这是 0.2.33 的原始 bug：候选开奖只收了 shunzi/baozi，占 86% 的 other
+        被过滤掉，一笔注要等到「下一次真开顺/豹」才算，常常隔几小时超过等待
+        上限，于是几十笔永远挂在待开奖。
+        """
+        self.store.record_bet(9002, dice.BAOZI, 800, bet_text="豹子 800")
+        self.store.upsert_thread(9002, bet_at="2026-12-06T10:34:34+08:00")
+        self.store.add_history(6666, (2, 6, 6), dice.OTHER, at="2026-12-06 10:45:10")
+        settled = self.plugin._settle_by_time(self.store)
+        self.assertEqual(settled, 1)
+        self.assertEqual(self.store.thread_status(9002), store.ST_SETTLED)
+        self.assertEqual(self.store.day_snapshot()["losses"], 1)
+        self.assertEqual(self.store.day_snapshot()["profit"], -800)
+
     def test_api_settle_reports_counts(self) -> None:
         """手动结算接口应立刻返回「结算几笔、待开奖 before→after」。"""
         self.store.record_bet(104, dice.BAOZI, 1000, bet_text="豹子 1000")

@@ -56,7 +56,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.33"
+__version__ = "0.2.34"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -2579,8 +2579,12 @@ class Sbzbjz(_PluginBase):
         draws: list[tuple[datetime, str]] = []
         for rec in history or []:
             at = self._parse_ts_local(rec.get("at") or rec.get("time"))
-            play = str(rec.get("play") or "")
-            if at is not None and play in dice.PAYOUT:
+            play = str(rec.get("play") or "").strip()
+            # 每一次开奖都是候选：开了 other（既非顺子也非豹子）就说明这注输了。
+            # 旧写法只收 shunzi/baozi，等于要「等到下一次真开顺/豹」才认结果——
+            # 而顺/豹合计只占约 14%，中间常隔几小时，绝大多数注会因超过等待上限
+            # 而永远配不上，症状就是「几十笔永远待开奖」。
+            if at is not None and play:
                 draws.append((at, play))
         if not draws:
             return 0
