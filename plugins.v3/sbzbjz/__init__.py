@@ -56,7 +56,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.34"
+__version__ = "0.2.35"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -2559,9 +2559,12 @@ class Sbzbjz(_PluginBase):
         tid 命中。按 tid 匹配因此永远结算不了。
 
         而时间轴是连续可靠的：每笔注都押在「当前待开奖那一轮」，它之后的
-        下一次开奖就是这注的结果。这里以 ``bet_at`` 为锚，取之后最近、且尚未
-        被别的注占用的那次开奖；间隔超过 ``max_wait_minutes`` 视为那一轮没开
-        （或历史有缺口），跳过不猜。
+        下一次开奖就是这注的结果。这里以 ``bet_at`` 为锚，取之后最近、且在
+        等待上限之内的那次开奖。
+
+        **不设「一次开奖只能配一笔注」的限制**：同一轮里若下了两笔，它们本就
+        该对应同一次开奖；而一旦按「占用/未占用」去抢，密集下注时靠后的注会被
+        前面的注把候选开奖抢光，永远配不上（0.2.33 实测就残留十几笔长挂）。
 
         Args:
             store: 账本。
@@ -2589,7 +2592,6 @@ class Sbzbjz(_PluginBase):
         if not draws:
             return 0
         draws.sort(key=lambda x: x[0])
-        used: set[int] = set()
         alias = {"豹子": dice.BAOZI, "顺子": dice.SHUNZI}
         try:
             pending = store.pending_settle(include_give_up=True)
@@ -2612,7 +2614,7 @@ class Sbzbjz(_PluginBase):
                 continue
             match: tuple[int, str] | None = None
             for idx, (at, actual) in enumerate(draws):
-                if idx in used or at <= bet_at:
+                if at <= bet_at:
                     continue
                 if (at - bet_at).total_seconds() > max_wait_minutes * 60:
                     break
@@ -2621,7 +2623,6 @@ class Sbzbjz(_PluginBase):
             if match is None:
                 continue
             idx, actual = match
-            used.add(idx)
             tid = int(item.get("tid") or 0)
             if play == actual:
                 net = int(round(amount * (dice.PAYOUT[play] - 1.0)))
