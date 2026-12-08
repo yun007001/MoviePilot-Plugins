@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import tempfile
@@ -38,6 +39,12 @@ MAX_HISTORY = 800
 
 #: 保留的帖子状态条数（防止 state.json 无限膨胀）
 MAX_THREADS = 600
+
+#: ``ST_FAILED`` 帖子的保留上限。解析失败的帖子只用于暴露问题、排查故障，
+#: 不承担任何账务事实，因此无需永久保留；长期运行若不设上限，失败帖会随
+#: 时间无界增长、把 ``state.json`` 撑爆。注意 ``ST_SUBMITTED``（已下注待
+#: 结算）**永不裁剪**，那是幂等与金融安全的底线。
+MAX_FAILED_THREADS = 200
 
 #: 下注/结算流水保留条数。流水是「今日/本周/本月/年度」战绩的唯一可靠来源
 #: （threads 会被裁剪、day 只存当天），按每天几十笔算，5000 条足够追溯一年。
@@ -111,6 +118,12 @@ class Store:
         self._lock = threading.RLock()
         self._state: dict[str, Any] = default_state()
         self._loaded = False
+        # 周期战绩缓存：``period_stats()`` 每次要把整条流水按四个周期分桶重算，
+        # 而 ``check_risk``（每轮多次）与页面渲染都会调用它。用「流水版本号 +
+        # 今日日期」做失效键：任何改动 ledger 的写操作都递增版本号并清空缓存，
+        # 因此缓存永不过期、也不会把旧账算进来。
+        self._ledger_version = 0
+        self._period_stats_cache: tuple[Any, ...] | None = None
 
     # -- 基础 ---------------------------------------------------------------
 
@@ -140,7 +153,16 @@ class Store:
                     state["last_error"] = f"state.json 读取失败，已重建：{exc}"
             self._state = state
             self._loaded = True
+            self._invalidate_ledger_cache()
             return self._state
+
+    def _invalidate_ledger_cache(self) -> None:
+        """流水发生任何变化后调用：递增版本号并丢弃周期战绩缓存。
+
+        调用方必须已持有 ``self._lock``（本类所有写路径都在锁内）。
+        """
+        self._ledger_version += 1
+        self._period_stats_cache = None
 
     def _migrate(self, data: dict[str, Any]) -> dict[str, Any]:
         """把磁盘上的旧结构补成当前结构。缺字段一律补默认值，不猜内容。"""
@@ -251,14 +273,33 @@ class Store:
             return item
 
     def _trim_threads(self) -> None:
-        """只保留最近的 ``MAX_THREADS`` 条，按 updated_at 排序。
+        """只保留最近的 ``MAX_THREADS`` 条，按 updated_at 排序；另对失败帖单独设上限。
 
         ``submitted`` 但未结算的帖子**永不裁剪**——丢了它就等于丢了幂等保护，
-        可能导致重复下注。
+        可能导致重复下注。``failed`` 帖只用于暴露解析问题，保留最近
+        ``MAX_FAILED_THREADS`` 条即可，防止长期运行把 ``state.json`` 撑爆。
+
+        性能：先按长度快速判断是否需要动手——绝大多数轮次里帖子总量远未触顶，
+        直接返回，避免每次都做一次全量排序（``record_bet`` / ``record_settle``
+        每次都会走到这里）。
         """
         threads = self._state["threads"]
+        failed_count = sum(1 for v in threads.values() if v.get("status") == ST_FAILED)
+        if len(threads) <= MAX_THREADS and failed_count <= MAX_FAILED_THREADS:
+            return
+        # 先裁剪「解析失败」帖：按 updated_at 保留最近 MAX_FAILED_THREADS 条。
+        if failed_count > MAX_FAILED_THREADS:
+            failed = [
+                (k, v)
+                for k, v in threads.items()
+                if v.get("status") == ST_FAILED
+            ]
+            failed.sort(key=lambda kv: str(kv[1].get("updated_at") or ""), reverse=True)
+            for k, _v in failed[MAX_FAILED_THREADS:]:
+                threads.pop(k, None)
         if len(threads) <= MAX_THREADS:
             return
+        # 总量超限：已提交（金融安全）与被保留的失败帖都不裁，其余按时间保留。
         pinned = {
             k: v
             for k, v in threads.items()
@@ -544,6 +585,9 @@ class Store:
                 entry["ts"] = bet_at
                 entry["restamped"] = True
                 fixed += 1
+            if fixed:
+                # 时间戳被就地改写：周期分桶结果会变，缓存必须失效。
+                self._invalidate_ledger_cache()
             return fixed
 
     def _append_ledger(self, entry: dict[str, Any]) -> None:
@@ -557,6 +601,8 @@ class Store:
         self._state["ledger"].append(item)
         if len(self._state["ledger"]) > MAX_LEDGER:
             del self._state["ledger"][: len(self._state["ledger"]) - MAX_LEDGER]
+        # 流水变了：周期战绩缓存必须失效（本方法恒在锁内被调用）。
+        self._invalidate_ledger_cache()
 
     def halt_day(self, reason: str) -> None:
         """当日停止。次日 ``roll_day`` 时自动恢复。"""
@@ -759,8 +805,24 @@ class Store:
         另返回 ``pending``：该周期内**已下注但还没结算**的笔数。它必须
         显式暴露出来——否则「12 笔、盈亏 +0、赢 0 输 0」看起来像是数据在糊弄人，
         实际是这 12 笔都还没开奖结算。
+
+        性能：结果按「流水版本号 + 当日日期」缓存。``check_risk`` 每轮要调它
+        好几次、页面渲染也会调，而全量分桶在流水积累到几千条后并不便宜。
+        返回给调用方的是**深拷贝**，避免调用方就地改动返回值污染缓存。
         """
         moment = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
+        today_key = today_str(moment)
+        with self._lock:
+            cache = self._period_stats_cache
+            if (
+                cache is not None
+                and cache[0] == self._ledger_version
+                and cache[1] == today_key
+            ):
+                # 命中：返回深拷贝，调用方随便改都不影响缓存。
+                return copy.deepcopy(cache[2])
+            ledger = list(self._state.get("ledger") or [])
+            version = self._ledger_version
         day0 = moment.replace(hour=0, minute=0, second=0, microsecond=0)
         starts = {
             "today": day0,
@@ -776,8 +838,6 @@ class Store:
         # 差值为负就夹到 0（跨周期结算会出现「今天结算的昨天那笔」）。
         # 早先按 tid 集合算，12 笔下注里若有重复 tid 会显示成 8 笔，数字对不上账。
         pending_count: dict[str, int] = {key: 0 for key in starts}
-        with self._lock:
-            ledger = list(self._state.get("ledger") or [])
         for entry in ledger:
             ts = self._parse_ts(entry.get("ts") or "")
             if ts is None:
@@ -801,7 +861,11 @@ class Store:
                     pending_count[key] = max(0, pending_count[key] - 1)
         for key in starts:
             buckets[key]["pending"] = pending_count[key]
-        return buckets
+        with self._lock:
+            # 只有在计算期间流水没变时才缓存，避免把过期结果写回缓存。
+            if self._ledger_version == version:
+                self._period_stats_cache = (version, today_key, buckets)
+        return copy.deepcopy(buckets)
 
 
 __all__ = [

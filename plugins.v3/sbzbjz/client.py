@@ -1,4 +1,4 @@
-﻿"""网络层：只负责把 HTTP 请求发出去，并把响应原样带回来。
+"""网络层：只负责把 HTTP 请求发出去，并把响应原样带回来。
 
 这一层**不做三件事**：
 1. 不解析页面 —— 解析在 :mod:`parsers`，失败要抛 :class:`parsers.ParseError`；
@@ -95,17 +95,32 @@ class ResponseError(NetworkError):
 
 # -- 脱敏 -------------------------------------------------------------------
 
-# 只匹配"键=值"或"键: 值"形态，避免把正常正文里的数字也打码
+# 只匹配"键=值"或"键: 值"形态，避免把正常正文里的数字也打码。
+# 值与键的分隔用 ``[:=]``；**值**允许匹配 NexusPHP/论坛常见的 URL/Cookie 编码
+# 字符集 ``[^;\s"'&<>]+``（覆盖 base64、%XX、连字符、下划线等），同时以长度
+# 下限 ``{4,}`` 与"必须紧跟键名"两个约束，避免误伤普通中文正文、tid、点数、
+# URL 路径（键名前的 ``\b`` 与值里的分隔符都要求是键值形态才会命中）。
 _MASK_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    # cdb_sid=xxxx; cdb_auth=yyyy; 之类
-    (re.compile(r"(?i)\b(cdb_[a-z0-9_]{2,20}\s*=\s*)([^;\s\"']{4,})"), r"\1***"),
+    # cdb_sid=xxxx; cdb_auth=yyyy; c_secure_pass=zzz 等 NexusPHP 凭证
+    (re.compile(r"(?i)\b((?:cdb|discuz)_[a-z0-9_]{2,24}\s*=\s*)([^;\s\"'&<>]{3,})"), r"\1***"),
+    # c_secure_uid / c_secure_pass / c_secure_login
+    (re.compile(r"(?i)\b(c_secure_[a-z0-9_]{2,24}\s*[:=]\s*)([^;\s\"'&<>]{3,})"), r"\1***"),
     # cookie: xxxx   /  Cookie=xxxx
-    (re.compile(r"(?i)\b(cookie\s*[:=]\s*)([^\s\"';]{4,})"), r"\1***"),
+    (re.compile(r"(?i)\b(cookies?\s*[:=]\s*)([^;\s\"';]{4,})"), r"\1***"),
     # authorization: Bearer xxxx
     (re.compile(r"(?i)\b(authorization\s*[:=]\s*)(?:bearer\s+)?([^\s\"';]{4,})"), r"\1***"),
+    # 常见 token / auth / passkey / session / sid 键（键值形态才命中）
+    (
+        re.compile(
+            r"(?i)\b((?:access[_-]?token|refresh[_-]?token|token|auth|auth[_-]?key|"
+            r"passkey|apikey|api[_-]?key|session|session[_-]?id|sid|"
+            r"secret|client[_-]?secret)\s*[:=]\s*)([^;\s\"'&<>]{6,})"
+        ),
+        r"\1***",
+    ),
     # formhash=xxxx（提交凭据，不是密码，但也不该进日志）
     (re.compile(r"(?i)\b(formhash\s*=\s*)([0-9a-z]{4,})"), r"\1***"),
-    (re.compile(r"(?i)\b(password\s*=\s*)([^&\s\"']{2,})"), r"\1***"),
+    (re.compile(r"(?i)\b(password\s*[:=]\s*)([^&\s\"']{2,})"), r"\1***"),
 )
 
 # 完全按值打码的键（用于 dict 形式的配置回显）
@@ -116,12 +131,23 @@ _SENSITIVE_KEYS = frozenset(
         "authorization",
         "auth",
         "token",
+        "access_token",
+        "refresh_token",
+        "passkey",
+        "apikey",
+        "api_key",
+        "session",
+        "session_id",
+        "sid",
         "password",
         "passwd",
         "secret",
+        "client_secret",
         "formhash",
         "cdb_sid",
         "cdb_auth",
+        "c_secure_pass",
+        "c_secure_uid",
     }
 )
 

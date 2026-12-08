@@ -1821,5 +1821,262 @@ class TestNotifyPolicy(unittest.TestCase):
         self.assertEqual(self.pushed, [])
 
 
+# ---------------------------------------------------------------------------
+# 0.2.40 新增优化的回归用例
+# ---------------------------------------------------------------------------
+
+
+class TestV0240Enhancements(unittest.TestCase):
+    """锁定 0.2.40 的六项增强：周期缓存、失败帖裁剪、脱敏强化、
+    离线结算配额公平化、历史结算防误判、详情页明暗双主题契约。"""
+
+    def setUp(self) -> None:
+        self.plugin = sbzbjz.Sbzbjz()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = store.Store(self._tmp.name)
+        self.store.load()
+        self.plugin._enabled = True
+        self.plugin._store = self.store
+        self.plugin._client = _FakeClient()
+        self.plugin._notify = False
+
+    def tearDown(self) -> None:
+        self.plugin.stop_service()
+        self._tmp.cleanup()
+
+    # ---- 1) period_stats 缓存 -------------------------------------------------
+    def test_period_stats_cache_hit(self) -> None:
+        self.store.record_bet(2001, dice.BAOZI, 1000, bet_text="豹子 1000")
+        first = self.store.period_stats()
+        # 命中缓存：与首次结果相等
+        second = self.store.period_stats()
+        self.assertEqual(first, second)
+        self.assertTrue(self.store._period_stats_cache is not None)
+        self.assertEqual(int(first["today"]["bets"]), 1)
+        self.assertEqual(int(first["today"]["staked"]), 1000)
+
+    def test_period_stats_invalidates_on_write(self) -> None:
+        self.store.record_bet(2002, dice.BAOZI, 500, bet_text="豹子 500")
+        a = self.store.period_stats()
+        self.assertEqual(int(a["today"]["bets"]), 1)
+        # 写入新流水 -> 版本号递增 -> 缓存清空
+        self.store.record_bet(2003, dice.SHUNZI, 500, bet_text="顺子 500")
+        self.assertIsNone(self.store._period_stats_cache)
+        b = self.store.period_stats()
+        self.assertEqual(int(b["today"]["bets"]), 2)
+        self.assertEqual(int(b["today"]["staked"]), 1000)
+
+    def test_period_stats_returns_deep_copy(self) -> None:
+        self.store.record_bet(2004, dice.BAOZI, 700, bet_text="豹子 700")
+        out = self.store.period_stats()
+        out["today"]["profit"] = 999999
+        out["today"]["bets"] = 12345
+        # 调用方就地改返回值，不能污染缓存 / 下一次的结果
+        again = self.store.period_stats()
+        self.assertNotEqual(int(again["today"]["bets"]), 12345)
+        self.assertEqual(int(again["today"]["bets"]), 1)
+        self.assertEqual(int(again["today"]["profit"]), 0)
+
+    # ---- 2) _trim_threads：失败帖封顶、已提交永不裁剪 -------------------------
+    def test_trim_caps_failed_threads(self) -> None:
+        cap = store.MAX_FAILED_THREADS
+        # 造 (cap + 30) 条解析失败帖
+        for i in range(cap + 30):
+            self.store.upsert_thread(
+                100000 + i,
+                status=store.ST_FAILED,
+                updated_at=f"2026-12-01T00:{i // 60:02d}:{i % 60:02d}",
+            )
+        failed = [
+            v for v in self.store._state["threads"].values()
+            if v.get("status") == store.ST_FAILED
+        ]
+        self.assertLessEqual(len(failed), cap, "失败帖必须封顶到 MAX_FAILED_THREADS")
+        self.assertEqual(cap, 200)
+
+    def test_trim_never_prunes_submitted(self) -> None:
+        # 造超过 MAX_THREADS 总量的已提交帖（金融安全，一条都不能丢）
+        total = store.MAX_THREADS + 50
+        for i in range(total):
+            self.store.upsert_thread(
+                200000 + i,
+                status=store.ST_SUBMITTED,
+                bet_at=f"2026-12-01T00:{i % 60:02d}:00",
+            )
+        submitted = [
+            v for v in self.store._state["threads"].values()
+            if v.get("status") == store.ST_SUBMITTED
+        ]
+        self.assertEqual(len(submitted), total, "已提交帖永不裁剪")
+
+    # ---- 3) mask() 打码 -------------------------------------------------------
+    def test_mask_sensitive_fields(self) -> None:
+        cases = [
+            ("cdb_auth=abc123def456;", "abc123def456"),
+            ("c_secure_pass: zzz999888777", "zzz999888777"),
+            ("token=deadbeefcafe11", "deadbeefcafe11"),
+            ("cookie: secretcookievalue", "secretcookievalue"),
+        ]
+        for raw, secret in cases:
+            masked = sb_client.mask(raw)
+            self.assertNotIn(secret, masked, f"{raw!r} 的敏感值未被打码：{masked!r}")
+            self.assertIn("***", masked)
+
+    def test_mask_keeps_normal_chinese_and_tid(self) -> None:
+        text = "本轮开奖时间: 2026-12-05 06:41:15 【 大 2,3,4 】 tid=86303 豹子"
+        masked = sb_client.mask(text)
+        self.assertIn("86303", masked, "普通 tid 不能被误伤")
+        self.assertIn("豹子", masked, "普通中文不能被误伤")
+        self.assertIn("本轮开奖时间", masked)
+
+    # ---- 4) 离线结算不占用网络补结算配额 -------------------------------------
+    def test_offline_settle_does_not_consume_net_quota(self) -> None:
+        # 造 SETTLE_MAX_PER_ROUND + 4 笔押宝子的注
+        n = sbzbjz.SETTLE_MAX_PER_ROUND + 4
+        for i in range(n):
+            self.store.record_bet(5000 + i, dice.BAOZI, 500, bet_text="豹子 500")
+        # 全部都能按已采集开奖历史离线结算（开其他 → 判负）
+        for i in range(n):
+            self.store.add_history(5000 + i, (1, 2, 3), dice.SHUNZI)
+        net_calls: list[int] = []
+
+        def fake_fetch(tid: int, *args: object, **kwargs: object) -> str:
+            net_calls.append(tid)
+            return ""
+
+        self.plugin._client.fetch_thread = fake_fetch  # type: ignore[method-assign]
+        total = self.plugin._settle_pending(store=self.store, client=self.plugin._client)
+        # 离线结算全部 n 笔，且因为已全部离线圈结算，网络路径无待结算可抓
+        self.assertEqual(total, n)
+        self.assertEqual(net_calls, [], "离线能结算的注不应再去发网络请求")
+        self.assertEqual(int(self.store.period_stats()["today"]["pending"]), 0)
+
+    # ---- 5) _settle_by_history 历史开奖时间早于 bet_at 不误结算 --------------
+    def test_settle_by_history_skips_draw_before_bet(self) -> None:
+        self.store.record_bet(6001, dice.BAOZI, 1000, bet_text="豹子 1000")
+        # 下注在 12:10，历史里同 tid 的开奖时间却是 09:00（远古同名 tid）
+        self.store.upsert_thread(6001, bet_at="2026-12-07T12:10:00+08:00")
+        self.store.add_history(
+            6001, (6, 6, 6), dice.BAOZI, at="2026-12-07 09:00:00"
+        )
+        settled = self.plugin._settle_by_history(self.store)
+        self.assertEqual(settled, 0, "开奖时间早于下注时间必须跳过，不能误结算")
+        self.assertEqual(self.store.thread_status(6001), store.ST_SUBMITTED)
+        self.assertEqual(int(self.store.period_stats()["today"]["profit"]), 0)
+
+    # ---- 6) build_page / get_page V3 契约 ------------------------------------
+    def _page_html(self, elements: list[dict]) -> str:
+        parts: list[str] = []
+        for card in elements:
+            for body in card.get("content", []):
+                if isinstance(body, dict):
+                    parts.append(str(body.get("html") or ""))
+                    parts.append(str(body.get("text") or ""))
+        return "\n".join(parts)
+
+    def _assert_v3_contract(self, elements: list[dict]) -> str:
+        import re as _re
+
+        self.assertIsInstance(elements, list)
+        self.assertGreater(len(elements), 0)
+        # 全顶层 VCard
+        for e in elements:
+            self.assertEqual(e["component"], "VCard")
+        html = self._page_html(elements)
+        # 无 <style>/<svg>/<script>
+        for bad in ("<style", "<svg", "<script"):
+            self.assertNotIn(bad, html.lower(), f"页面不应包含 {bad}")
+        # 恰好 2 张表格
+        tables = _re.findall(r"<table.*?</table>", html, flags=_re.S)
+        self.assertEqual(len(tables), 2, "应恰好有两张统计表")
+        for table in tables:
+            head = _re.search(r"<thead>(.*?)</thead>", table, flags=_re.S)
+            body = _re.search(r"<tbody>(.*?)</tbody>", table, flags=_re.S)
+            self.assertIsNotNone(head)
+            self.assertIsNotNone(body)
+            th_count = len(_re.findall(r"<th\b", head.group(1)))
+            for tr in _re.findall(r"<tr>(.*?)</tr>", body.group(1), flags=_re.S):
+                self.assertEqual(len(_re.findall(r"<td\b", tr)), th_count)
+        return html
+
+    def test_build_page_empty_state(self) -> None:
+        elements = self.plugin.get_page()
+        html = self._assert_v3_contract(elements)
+        self.assertIn("暂无开奖记录", html)
+
+    def test_build_page_rich_state(self) -> None:
+        # 账户
+        self.store.set_profile("SkyPlayer", 128450.5, "128,450.5")
+        # 丰富历史：顺子 / 豹子 / 普通（大小）混合，25 期
+        rolls = [
+            ((1, 2, 3), dice.SHUNZI), ((6, 6, 6), dice.BAOZI),
+            ((2, 6, 5), dice.OTHER), ((4, 5, 6), dice.SHUNZI),
+            ((1, 1, 1), dice.BAOZI), ((3, 3, 2), dice.OTHER),
+            ((2, 3, 4), dice.SHUNZI), ((5, 5, 5), dice.BAOZI),
+            ((6, 2, 1), dice.OTHER), ((3, 4, 5), dice.SHUNZI),
+            ((2, 2, 2), dice.BAOZI), ((4, 6, 1), dice.OTHER),
+            ((1, 2, 3), dice.SHUNZI), ((3, 3, 3), dice.BAOZI),
+            ((5, 1, 2), dice.OTHER), ((4, 5, 6), dice.SHUNZI),
+            ((6, 6, 1), dice.OTHER), ((1, 1, 2), dice.OTHER),
+            ((2, 3, 4), dice.SHUNZI), ((5, 2, 6), dice.OTHER),
+            ((4, 4, 4), dice.BAOZI), ((1, 3, 5), dice.OTHER),
+            ((2, 4, 6), dice.OTHER), ((3, 4, 5), dice.SHUNZI),
+            ((6, 1, 4), dice.OTHER),
+        ]
+        base = 7000
+        for idx, (roll, play) in enumerate(rolls):
+            self.store.add_history(
+                base + idx, roll, play,
+                at=f"2026-12-07 {(idx // 6 + 8):02d}:{(idx * 7) % 60:02d}:00",
+            )
+        # 顺子漏 10 期 → 触发下注建议（无顺子出现在最近窗口）
+        for i in range(10):
+            self.store.add_history(
+                8000 + i, (2, 6, 5), dice.OTHER,
+                at=f"2026-12-07 {(18 + i // 6):02d}:{(i * 5) % 60:02d}:00",
+            )
+        # 周期战绩（今日/本周/本月/年度 有盈有亏）
+        self.store._state["day"].update(
+            {"wins": 3, "losses": 2, "profit": 4200, "bets": 5}
+        )
+        # 一笔待结算
+        self.store.record_bet(9001, dice.BAOZI, 800, bet_text="豹子 800")
+        history = self.store.history()
+        summary = strategy.summarize(history, self.plugin._window)
+        # 构造本轮建议（含 play_name / amount / reason / expected_net）
+        self.plugin._last_result = {
+            "suggestion": strategy.suggest(
+                history,
+                window=self.plugin._window,
+                miss_threshold={dice.BAOZI: 9999},  # 只让顺子可能触发
+                min_bet=500, max_bet=1000, min_sample=20,
+                rand_int=lambda a, b: 888,
+            ),
+            "notice": "本轮已按建议执行",
+        }
+        elements = self.plugin.get_page()
+        html = self._assert_v3_contract(elements)
+        # 真骰子点阵存在（title="N"）
+        self.assertIn('title="1"', html)
+        # 走势条存在（左旧 → 右新图例）
+        self.assertIn("左旧", html)
+        self.assertIn("顺子", html)
+        self.assertIn("豹子", html)
+
+    def test_build_page_halted_risk_state(self) -> None:
+        self.store.halt_day("连续失败 5 次")
+        elements = self.plugin.get_page()
+        html = self._assert_v3_contract(elements)
+        self.assertIn("当日已停止", html)
+
+    def test_build_page_escapes_dynamic_html(self) -> None:
+        # 用户名含 HTML 特殊字符，必须被转义（不出现裸标签）
+        self.store.set_profile("<b>坏名字</b>", 100.0, "100.0")
+        elements = self.plugin.get_page()
+        html = self._page_html(elements)
+        self.assertNotIn("<b>坏名字</b>", html)
+        self.assertIn("&lt;b&gt;", html)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

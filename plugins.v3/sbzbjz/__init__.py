@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import html
 import importlib
 import inspect
 import random
@@ -33,7 +34,7 @@ import traceback
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import dice, parsers, strategy
+from . import dice, form, parsers, strategy, ui
 from .client import (
     AuthError,
     NetworkError,
@@ -56,7 +57,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.39"
+__version__ = "0.2.40"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -946,361 +947,28 @@ class Sbzbjz(_PluginBase):
 
     @staticmethod
     def _to_v3_form(fields: List[dict]) -> List[dict]:
-        """把内部字段定义转换成 V3 宿主能渲染的 Vuetify JSON。
-
-        V3 只认 ``component`` / ``props`` / ``content`` 结构，
-        V2 的 ``id`` / ``title`` / ``type`` 会被整段忽略——配置页因此一片空白。
-        ``props.model`` 就是 :meth:`_apply_config` 读取的 key，必须一一对应。
-        """
-        rows: List[dict] = []
-        cols: List[dict] = []
-        for field in fields:
-            kind = field.get("type")
-            props: Dict[str, Any] = {
-                "model": field["id"],
-                "label": field["title"],
-            }
-            if kind == "switch":
-                component = "VSwitch"
-            elif kind == "select":
-                component = "VSelect"
-                if not field.get("single"):
-                    props["multiple"] = True
-                    props["chips"] = True
-                props["items"] = [
-                    {"title": opt["title"], "value": opt["value"]}
-                    for opt in field.get("options", [])
-                ]
-            else:
-                component = "VTextField"
-                if field.get("placeholder"):
-                    props["placeholder"] = field["placeholder"]
-            if field.get("tooltip"):
-                props["hint"] = field["tooltip"]
-                props["persistentHint"] = True
-            cols.append(
-                {
-                    "component": "VCol",
-                    "props": {"cols": 12, "md": 6},
-                    "content": [{"component": component, "props": props}],
-                }
-            )
-            if len(cols) == 2:
-                rows.append({"component": "VRow", "content": cols})
-                cols = []
-        if cols:
-            rows.append({"component": "VRow", "content": cols})
-        return [{"component": "VForm", "content": rows}]
+        """把内部字段定义转换成 V3 宿主能渲染的 Vuetify JSON（委托给 :mod:`sbzbjz.form`）。"""
+        return form.to_v3_form(fields)
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
-        """配置表单。每个 ``id`` 必须与 :meth:`_apply_config` 读取的 key 完全一致。"""
-        try:
-            threshold_text = ",".join(
-                f"{key}:{self._miss_threshold.get(key, strategy.DEFAULT_MISS_THRESHOLD[key])}"
-                for key in (dice.SHUNZI, dice.BAOZI)
-            )
-        except Exception:
-            threshold_text = "顺子:8,豹子:35"
+        """配置表单。每个 ``id`` 必须与 :meth:`_apply_config` 读取的 key 完全一致。
+
+        表单构建逻辑已抽离到 :mod:`sbzbjz.form`（:func:`form.build_form`），
+        这里只负责收集当前运行时值并调用它。契约（36 个键、VSelect 顺序、
+        VForm/VRow/VCol 结构）由 ``form`` 模块保证，见其模块文档。
+        """
         try:
             site_options = self._site_options()
         except Exception:
             site_options = [
                 {"title": self._site_name or "hdsky", "value": self._site_name or "hdsky"}
             ]
-        form: List[dict] = [
-            # ---- 总开关 ----
-            {
-                "id": "enabled",
-                "title": "启用插件",
-                "type": "switch",
-                "default": self._enabled,
-                "tooltip": "关闭后不再定时抓取，也不推送任何消息",
-            },
-            {
-                "id": "run_after_save",
-                "title": "保存后运行一次",
-                "type": "switch",
-                "default": self._run_after_save,
-                "tooltip": "保存配置后立即在后台跑一轮，马上看到最新数据（样本未补齐时会自动补样本）",
-            },
-            {
-                "id": "notify",
-                "title": "发送通知",
-                "type": "switch",
-                "default": self._notify,
-                "tooltip": "总开关。关闭后中奖与出错也不再推送",
-            },
-            {
-                "id": "notify_scope",
-                "title": "通知范围",
-                "type": "select",
-                "single": True,
-                "default": self._notify_scope,
-                "options": [
-                    {"title": "仅中奖与出错（推荐）", "value": NOTIFY_SCOPE_IMPORTANT},
-                    {"title": "每轮都推建议", "value": NOTIFY_SCOPE_ALL},
-                ],
-                "tooltip": "默认只在中奖、出错时各推一条；每轮的建议不推，避免几十条同样的话刷屏",
-            },
-            {
-                "id": "only_notify",
-                "title": "只提示不下注",
-                "type": "switch",
-                "default": self._only_notify,
-                "tooltip": "已废弃，保留仅兼容旧配置。现在建议即下注，不再区分只提示/下注",
-            },
-            {
-                "id": "auto_bet",
-                "title": "允许自动下注",
-                "type": "switch",
-                "default": self._auto_bet,
-                "tooltip": f"已废弃，保留仅兼容旧配置。{strategy.MARKET_BAN_NOTE}",
-            },
-            {
-                "id": "dry_run",
-                "title": "演练模式",
-                "type": "switch",
-                "default": self._dry_run,
-                "tooltip": "已废弃，保留仅兼容旧配置。现在建议即下注，不再有空转演练",
-            },
-            {
-                "id": "mark_notice_read",
-                "title": "回帖后标记已读",
-                "type": "switch",
-                "default": self._mark_notice_read,
-                "tooltip": "把已处理的帖子标为已读，减少重复扫到旧帖",
-            },
-            # ---- 站点 ----
-            {
-                "id": "site_name",
-                "title": "站点（从站点管理选择）",
-                "type": "select",
-                "single": True,
-                "default": self._site_name,
-                "options": site_options,
-                "tooltip": "直接选站点管理里已登录的站点即可，Cookie 自动读取，无需再手填域名",
-            },
-            {
-                "id": "cookie",
-                "title": "Cookie（可选 · 直接粘贴）",
-                "type": "text",
-                "default": self._cookie,
-                "tooltip": "从站点管理读不到 Cookie 时才用：把浏览器里的整段 Cookie 粘进来覆盖",
-            },
-            {
-                "id": "base_url",
-                "title": "站点地址（可选）",
-                "type": "text",
-                "default": self._base_url,
-                "placeholder": "留空自动按所选站点推导",
-                "tooltip": "一般留空即可，会自动按所选站点推导；只有特殊域名才需手填，不含结尾斜杠",
-            },
-            {
-                "id": "forumids",
-                "title": "板块 ID",
-                "type": "text",
-                "default": ",".join(str(i) for i in self._forumids),
-                "placeholder": "71",
-                "tooltip": "多个用英文逗号分隔",
-            },
-            # ---- 解析规则（必须可配，不猜 DOM）----
-            {
-                "id": "thread_pattern",
-                "title": "帖子链接正则",
-                "type": "text",
-                "default": self._thread_pattern,
-                "tooltip": "从列表页提取 tid；写错会回退默认值并记错误日志",
-            },
-            {
-                "id": "dice_pattern",
-                "title": "骰子点数正则",
-                "type": "text",
-                "default": self._dice_pattern,
-                "tooltip": "必须能抓到三个 1-6 的点数，抓不到就报解析失败",
-            },
-            {
-                "id": "settle_pattern",
-                "title": "结算结果正则",
-                "type": "text",
-                "default": self._settle_pattern,
-                "tooltip": "抓输赢原文，用于统计真实盈亏",
-            },
-            # ---- 抓取节奏 ----
-            {
-                "id": "bootstrap_size",
-                "title": "首次样本量",
-                "type": "number",
-                "default": self._bootstrap_size,
-                "tooltip": (
-                    "200-300。首次启动分批抓满这些历史开奖并落盘；"
-                    "之后每轮只追加新增开奖，不再重复读历史"
-                ),
-            },
-            {
-                "id": "max_pages",
-                "title": "列表页最多翻页",
-                "type": "number",
-                "default": self._max_pages,
-                "tooltip": "上限 10，越大越容易被风控",
-            },
-            {
-                "id": "max_threads_per_round",
-                "title": "每轮最多抓详情页",
-                "type": "number",
-                "default": self._max_threads_per_round,
-                "tooltip": "上限 200。按 10-30 秒间隔算，20 条约需 3-10 分钟",
-            },
-            {
-                "id": "max_requests_per_day",
-                "title": "每日请求上限",
-                "type": "number",
-                "default": self._max_requests_per_day,
-                "tooltip": "0 表示不限。达到上限当日停止",
-            },
-            {
-                "id": "min_interval",
-                "title": "最小请求间隔（秒）",
-                "type": "number",
-                "default": self._min_interval,
-                "tooltip": "不得小于 3 秒",
-            },
-            {
-                "id": "max_interval",
-                "title": "最大请求间隔（秒）",
-                "type": "number",
-                "default": self._max_interval,
-                "tooltip": "实际间隔在最小与最大之间随机，且规避整分秒",
-            },
-            {
-                "id": "timeout",
-                "title": "请求超时（秒）",
-                "type": "number",
-                "default": self._timeout,
-                "tooltip": "不得小于 5 秒",
-            },
-            {
-                "id": "failure_limit",
-                "title": "连续失败上限",
-                "type": "number",
-                "default": self._failure_limit,
-                "tooltip": "连续解析或网络失败达到该值即当日停止，避免瞎跑",
-            },
-            # ---- 策略 ----
-            {
-                "id": "window",
-                "title": "统计窗口（期）",
-                "type": "number",
-                "default": self._window,
-                "tooltip": "只统计最近 N 期，不得小于 20",
-            },
-            {
-                "id": "min_sample",
-                "title": "出手最小样本（期）",
-                "type": "number",
-                "default": self._min_sample,
-                "tooltip": "窗口内样本不足此值一律不出手，避免拿薄样本当信号；不得小于 20",
-            },
-            {
-                "id": "plays",
-                "title": "参与玩法",
-                "type": "select",
-                "default": list(self._plays),
-                "options": [
-                    {"title": "顺子", "value": dice.SHUNZI},
-                    {"title": "豹子", "value": dice.BAOZI},
-                ],
-                "multiple": True,
-                "tooltip": "两种玩法都是负期望，豹子返还率略高",
-            },
-            {
-                "id": "miss_threshold",
-                "title": "遗漏阈值",
-                "type": "text",
-                "default": threshold_text,
-                "placeholder": "顺子:8,豹子:35",
-                "tooltip": (
-                    "连续遗漏达到阈值才出手；留空则按平均等待期推导（顺子 8、豹子 35）。"
-                    "格式 玩法:期数，逗号分隔"
-                ),
-            },
-            {
-                "id": "min_bet",
-                "title": "单注下限",
-                "type": "number",
-                "default": self._min_bet,
-                "tooltip": "单位与站点一致",
-            },
-            {
-                "id": "max_bet",
-                "title": "单注上限",
-                "type": "number",
-                "default": self._max_bet,
-                "tooltip": "小于下限时自动交换",
-            },
-            # ---- 风控（0 = 不限）----
-            {
-                "id": "max_bets_per_day",
-                "title": "每日最多下注次数",
-                "type": "number",
-                "default": self._max_bets_per_day,
-                "tooltip": "0 表示不限",
-            },
-            {
-                "id": "max_stake_per_day",
-                "title": "每日投入上限",
-                "type": "number",
-                "default": self._max_stake_per_day,
-                "tooltip": "0 表示不限",
-            },
-            {
-                "id": "stop_loss",
-                "title": "止损（当日亏损）",
-                "type": "number",
-                "default": self._stop_loss,
-                "tooltip": "0 表示不启用。触发后当日停止，次日恢复",
-            },
-            {
-                "id": "take_profit",
-                "title": "止盈（当日盈利）",
-                "type": "number",
-                "default": self._take_profit,
-                "tooltip": "0 表示不启用。触发后当日停止，次日恢复",
-            },
-            # ---- 调度 ----
-            {
-                "id": "poll_minutes",
-                "title": "轮询间隔（分钟）",
-                "type": "number",
-                "default": self._poll_minutes,
-                "tooltip": (
-                    "每 N 分钟唤醒一次；只在下方开奖窗口内真正请求站点。"
-                    "开奖并不是严格整点/半点，写死 */30 会扑空。"
-                ),
-            },
-            {
-                "id": "draw_window",
-                "title": "开奖窗口（±分钟）",
-                "type": "number",
-                "default": self._draw_window,
-                "tooltip": (
-                    "围绕整点与半点前后各 N 分钟抓取。"
-                    "默认 ±12 覆盖实测开奖 08:32/16:51/17:24/18:40/02:33/06:52。"
-                ),
-            },
-            {
-                "id": "cron",
-                "title": "自定义 cron（高级）",
-                "type": "text",
-                "default": self._cron,
-                "placeholder": "留空 = 使用上面的窗口调度",
-                "tooltip": "留空即用窗口调度；填写后完全按此 5 段表达式执行，忽略上面两项",
-            },
-        ]
-
-        default: Dict[str, Any] = {
+        values: Dict[str, Any] = {
             "enabled": self._enabled,
             "notify": self._notify,
             "notify_scope": self._notify_scope,
+            "_notify_scope_important": NOTIFY_SCOPE_IMPORTANT,
+            "_notify_scope_all": NOTIFY_SCOPE_ALL,
             "only_notify": self._only_notify,
             "auto_bet": self._auto_bet,
             "dry_run": self._dry_run,
@@ -1309,7 +977,6 @@ class Sbzbjz(_PluginBase):
             "site_name": self._site_name,
             "cookie": self._cookie,
             "base_url": self._base_url,
-            "forumids": ",".join(str(i) for i in self._forumids),
             "thread_pattern": self._thread_pattern,
             "dice_pattern": self._dice_pattern,
             "settle_pattern": self._settle_pattern,
@@ -1323,8 +990,6 @@ class Sbzbjz(_PluginBase):
             "failure_limit": self._failure_limit,
             "window": self._window,
             "min_sample": self._min_sample,
-            "plays": list(self._plays),
-            "miss_threshold": threshold_text,
             "min_bet": self._min_bet,
             "max_bet": self._max_bet,
             "max_bets_per_day": self._max_bets_per_day,
@@ -1336,7 +1001,17 @@ class Sbzbjz(_PluginBase):
             "cron": self._cron,
         }
         try:
-            return self._to_v3_form(form), default
+            return form.build_form(
+                site_options,
+                values,
+                plays=list(self._plays),
+                forumids=list(self._forumids),
+                miss_threshold=self._miss_threshold,
+                shunzi=dice.SHUNZI,
+                baozi=dice.BAOZI,
+                default_miss_threshold=strategy.DEFAULT_MISS_THRESHOLD,
+                market_ban_note=str(strategy.MARKET_BAN_NOTE),
+            )
         except Exception as exc:  # 兜底：表单构建异常也绝不返回空白配置页
             self._log("error", f"构建配置表单失败，改用最小表单：{exc}")
             return (
@@ -1366,35 +1041,19 @@ class Sbzbjz(_PluginBase):
                 },
             )
 
+
     # ======================================================================
     # 页面 / API / 定时 / 命令
     # ======================================================================
 
-    @staticmethod
-    def _card(title: str, bodies: List[dict]) -> dict:
-        """拼一张 Vuetify 卡片，避免页面代码里重复写组件骨架。"""
-        return {
-            "component": "VCard",
-            "props": {"variant": "tonal", "class": "mb-4"},
-            "content": [
-                {
-                    "component": "VCardTitle",
-                    "props": {"class": "text-subtitle-1"},
-                    "text": title,
-                }
-            ]
-            + list(bodies),
-        }
-
     def get_page(self) -> List[dict]:
-        """详情页面：账户（用户名/魔力值）+ 今日/本周/本月/年度战绩 +
-        逐把开奖结果 + 命中统计 + 返还率对照。
+        """详情页面：账户（用户名/魔力值）+ 周期战绩矩阵 + 本轮决策建议 +
+        近期开奖走势 + 命中统计 + 返还率对照 + 风险声明。
 
-        只展示已经落盘的事实与概率常识；`current_miss` 明确标注为
-        「已经遗漏多少期」，不写成「还差多少期会出」。
+        页面拼装逻辑集中在 :mod:`sbzbjz.ui`（设计系统 + ``build_page``）。这里
+        只负责采集数据并交给它渲染；任何一步取数失败都退化为优雅空状态，且
+        始终返回**合法的 VCard 列表**（V3 渲染边界：顶层元素一律 VCard）。
         """
-        import html as _html
-
         try:
             history = self._store.history() if self._store is not None else []
         except Exception:
@@ -1409,379 +1068,36 @@ class Sbzbjz(_PluginBase):
             summary = strategy.summarize([], self._window)
             state, profile, periods = {}, {}, {}
 
-        last = self._last_result or {}
-        esc = _html.escape
-
-        # 通用卡片样式：用 rgba，明暗主题都读得清，不写死背景色
-        card_style = (
-            "flex:1 1 150px;min-width:140px;padding:12px 14px;border-radius:12px;"
-            "background:rgba(128,128,128,.12);border:1px solid rgba(128,128,128,.22)"
-        )
-        label_style = "font-size:12px;opacity:.72;margin-bottom:4px"
-        value_style = "font-size:20px;font-weight:700;line-height:1.15"
-
-        def money_color(v: int) -> str:
-            # 中国习惯：盈利红、亏损绿、持平跟随主题色
-            if v > 0:
-                return "#e53935"
-            if v < 0:
-                return "#43a047"
-            return "inherit"
-
-        def kpi(label: str, block: dict) -> str:
-            bets = int(block.get("bets") or 0)
-            profit = int(block.get("profit") or 0)
-            wins = int(block.get("wins") or 0)
-            losses = int(block.get("losses") or 0)
-            pending = int(block.get("pending") or 0)
-            sign = "+" if profit >= 0 else ""
-            # 「12 笔 / 盈亏 +0 / 赢 0 输 0」如果不说清还剩几笔没开奖，
-            # 看起来就像凭空糊了一个 0 上去。待结算必须做成一眼可见的琥珀色 pill，
-            # 而不是 11px、opacity:.65 的弱化小字（浅色主题下几乎看不见）。
-            pending_html = (
-                '<span style="display:inline-block;margin-left:8px;padding:1px 8px;'
-                'border-radius:999px;font-size:11px;font-weight:600;'
-                'background:rgba(255,152,0,.16);color:#ef6c00">'
-                f"{pending} 笔待开奖</span>"
-                if pending > 0
-                else ""
+        try:
+            return ui.build_page(
+                history=history,
+                summary=summary,
+                state=state,
+                profile=profile,
+                periods=periods,
+                last_result=self._last_result or {},
+                thresholds=dict(self._miss_threshold or {}),
+                min_sample=int(self._min_sample or 0),
+                bootstrap_size=int(self._bootstrap_size or 0),
+                stop_loss=int(self._stop_loss or 0),
+                take_profit=int(self._take_profit or 0),
+                enabled=bool(self._enabled),
+                last_error=str(self._last_error or ""),
             )
-            tally = f"赢 {wins} · 输 {losses}"
-            if pending > 0:
-                tally += f" · 待开奖 {pending}"
-            return (
-                f'<div style="{card_style}">'
-                f'<div style="{label_style}">{esc(label)}</div>'
-                f'<div style="{value_style}">{bets}'
-                f'<span style="font-size:12px;font-weight:400;opacity:.7"> 笔</span></div>'
-                f'<div style="font-size:13px;margin-top:6px;color:{money_color(profit)}">'
-                f'盈亏 {sign}{profit} 魔力{pending_html}</div>'
-                f'<div style="font-size:11px;opacity:.6;margin-top:2px">{tally}</div>'
-                f'</div>'
-            )
-
-        # ---- 账户卡（用户名 / 魔力值 / 状态）----
-        username = str(profile.get("username") or "").strip() or "未获取（运行一次后显示）"
-        magic_text = str(profile.get("magic_text") or "").strip()
-        if not magic_text and profile.get("magic") is not None:
-            magic_text = f"{float(profile['magic']):,.1f}"
-        if not magic_text:
-            magic_text = "未获取"
-        status_text = "运行中" if (self._store is not None and self._enabled) else "未就绪"
-        sample_now = int(len(history))
-        account_html = (
-            '<div style="display:flex;flex-wrap:wrap;gap:12px">'
-            f'<div style="{card_style}"><div style="{label_style}">Sky 用户名</div>'
-            f'<div style="{value_style}">{esc(username)}</div></div>'
-            f'<div style="{card_style}"><div style="{label_style}">当前魔力值</div>'
-            f'<div style="{value_style};color:#f0a020">{esc(magic_text)}</div></div>'
-            f'<div style="{card_style}"><div style="{label_style}">运行状态</div>'
-            f'<div style="{value_style}">{esc(status_text)}</div>'
-            f'<div style="font-size:11px;opacity:.6;margin-top:4px">'
-            f'样本 {sample_now} / {int(self._bootstrap_size)}</div></div>'
-            '</div>'
-        )
-
-        # ---- 周期 KPI（今日/本周/本月/年度）----
-        periods_html = (
-            '<div style="display:flex;flex-wrap:wrap;gap:12px">'
-            + kpi("今日", periods.get("today") or {})
-            + kpi("本周", periods.get("week") or {})
-            + kpi("本月", periods.get("month") or {})
-            + kpi("年度", periods.get("year") or {})
-            + "</div>"
-        )
-
-        # ---- 逐把开奖（骰子点数 + 顺子/豹子/大小标签）----
-        _BADGE_COLORS = {
-            "顺子": "#2196f3",
-            "豹子": "#9c27b0",
-            "大": "#e53935",
-            "小": "#43a047",
-        }
-
-        def play_badge(roll) -> str:
-            try:
-                nums = [int(x) for x in roll]
-                label = dice.label_of(nums)
-            except Exception:
-                label = "其他"
-            color = _BADGE_COLORS.get(label, "#808080")
-            return (
-                f'<span style="display:inline-block;padding:0 6px;border-radius:6px;'
-                f'font-size:11px;background:{color}1a;color:{color}">{label}</span>'
-            )
-
-        def dice_html(roll) -> str:
-            try:
-                nums = [int(x) for x in roll]
-            except Exception:
-                return esc(str(roll))
-            return "".join(
-                '<span style="display:inline-flex;align-items:center;justify-content:center;'
-                'width:26px;height:26px;margin-right:4px;border-radius:6px;'
-                f'background:rgba(128,128,128,.18);font-weight:600">{n}</span>'
-                for n in nums
-            )
-
-        rows = []
-        for rec in history[:15]:
-            roll = rec.get("roll") or []
-            at = str(rec.get("at") or rec.get("time") or "")
-            rows.append(
-                '<div style="display:flex;align-items:center;gap:10px;padding:6px 0;'
-                'border-bottom:1px solid rgba(128,128,128,.15)">'
-                f'<div style="min-width:132px;font-size:12px;opacity:.75">{esc(at)}</div>'
-                f'<div>{dice_html(roll)}</div>'
-                f'<div>{play_badge(roll)}</div>'
-                f'<div style="margin-left:auto;font-size:12px;opacity:.6">'
-                f'#{esc(str(rec.get("tid") or ""))}</div>'
-                '</div>'
-            )
-        recent_html = "".join(rows) if rows else '<div style="opacity:.7">暂无开奖记录</div>'
-
-        # ---- 统计表：表头与数据用同一份列定义，杜绝列数错位 ----
-        # 截图曾出现「表头 7 列、数据 6 列」导致整行左移一位，
-        # 根因是表头写死、数据行由 format 拼字符串，两处各自维护会漂移。
-        _cell = "padding:4px 6px;text-align:right;white-space:nowrap"
-        _cell0 = "padding:4px 6px;text-align:left;white-space:nowrap"
-        _head = "padding:4px 6px;text-align:right;white-space:nowrap;opacity:.75;font-weight:500"
-        _head0 = "padding:4px 6px;text-align:left;white-space:nowrap;opacity:.75;font-weight:500"
-
-        def _table(headers: List[str], rows: List[List[Any]]) -> str:
-            # 表头与数据共用同一套列定义，杜绝「表头 7 列、数据 6 列」的错位；
-            # scope="col" 让读屏器知道这是列标题。
-            head = "".join(
-                f'<th scope="col" style="{_head0 if i == 0 else _head}">{esc(h)}</th>'
-                for i, h in enumerate(headers)
-            )
-            # 窄屏（Vuetify 卡片常被压到 400px 左右）下 7 列表格会挤爆，
-            # 外层 overflow-x:auto 让它变成横向滚动而不是换行错乱；偶行加淡底
-            # 便于横向追行。
-            body = "".join(
-                (
-                    '<tr style="background:rgba(128,128,128,.06)">'
-                    if idx % 2
-                    else "<tr>"
-                )
-                + "".join(
-                    f'<td style="{_cell0 if i == 0 else _cell}">{esc(str(v))}</td>'
-                    for i, v in enumerate(row)
-                )
-                + "</tr>"
-                for idx, row in enumerate(rows)
-            )
-            return (
-                '<div style="overflow-x:auto">'
-                '<table style="width:100%;border-collapse:collapse;font-size:13px;'
-                'table-layout:auto">'
-                f"<thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
-                "</div>"
-            )
-
-        stat_headers = ["玩法", "样本", "命中", "实际命中率", "理论概率", "当前遗漏", "最大遗漏"]
-        stat_rows_data: List[List[Any]] = []
-        for key in (dice.SHUNZI, dice.BAOZI):
-            row = (summary.get("stats") or {}).get(key) or {}
-            stat_rows_data.append([
-                row.get("name") or "",
-                int(row.get("total") or 0),
-                int(row.get("hits") or 0),
-                f'{float(row.get("rate") or 0) * 100:.2f}%',
-                f'{float(row.get("theory") or 0) * 100:.2f}%',
-                int(row.get("current_miss") or 0),
-                int(row.get("max_miss") or 0),
-            ])
-        stat_table = _table(stat_headers, stat_rows_data)
-
-        rate_headers = ["玩法", "中奖组合", "概率", "赔率", "公平赔率", "返还率", "庄家优势"]
-        rate_rows_data: List[List[Any]] = []
-        for row in summary.get("table") or []:
-            rate_rows_data.append([
-                row.get("play") or "",
-                row.get("hits") or "",
-                row.get("prob") or "",
-                row.get("payout") or "",
-                row.get("fair") or "",
-                row.get("return_rate") or "",
-                row.get("house_edge") or "",
-            ])
-        rate_table = _table(rate_headers, rate_rows_data)
-
-        # ---- 顶部状态条：一眼回答「在不在跑 / 有没有停盘 / 待结算几笔」----
-        day_block = state.get("day") or {}
-        halted = bool(day_block.get("halted"))
-        halt_reason = str(day_block.get("halt_reason") or "")
-        pending_total = int(state.get("pending_settle") or 0)
-        unresolved_total = int(state.get("unresolved") or 0)
-        last_err = str(state.get("last_error") or self._last_error or "")
-        updated = str(state.get("updated_at") or "")
-        upd_short = updated[11:16] if len(updated) >= 16 else (updated or "—")
-        today = periods.get("today") or {}
-        today_bets = int(today.get("bets") or 0)
-        today_profit = int(today.get("profit") or 0)
-        # 止损/止盈是「软风控」：不整轮停，只是不下注——采集开奖与结算照常。
-        # 状态条必须把这件事说清楚，否则用户看到「运行中」却没新下注会以为卡死。
-        _stop_loss = int(getattr(self, "_stop_loss", 0) or 0)
-        _take_profit = int(getattr(self, "_take_profit", 0) or 0)
-        stop_loss_hit = _stop_loss > 0 and today_profit <= -abs(_stop_loss)
-        take_profit_hit = _take_profit > 0 and today_profit >= abs(_take_profit)
-        if not self._enabled:
-            pill_bg, pill_fg, pill_txt = "rgba(128,128,128,.18)", "#616161", "未启用"
-        elif halted:
-            pill_bg, pill_fg, pill_txt = "rgba(239,108,0,.16)", "#ef6c00", "当日已停止"
-        elif stop_loss_hit:
-            pill_bg, pill_fg, pill_txt = (
-                "rgba(239,108,0,.16)",
-                "#ef6c00",
-                "止损中·只采集不下注",
-            )
-        elif take_profit_hit:
-            pill_bg, pill_fg, pill_txt = (
-                "rgba(239,108,0,.16)",
-                "#ef6c00",
-                "止盈中·只采集不下注",
-            )
-        elif last_err:
-            pill_bg, pill_fg, pill_txt = "rgba(239,108,0,.16)", "#ef6c00", "运行中（最近有报错）"
-        else:
-            pill_bg, pill_fg, pill_txt = "rgba(76,175,80,.16)", "#2e7d32", "运行中"
-        status_html = (
-            '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px">'
-            f'<span style="display:inline-flex;align-items:center;gap:6px;padding:3px 10px;'
-            f'border-radius:999px;font-size:12px;font-weight:600;'
-            f'background:{pill_bg};color:{pill_fg}">'
-            f'<span style="width:8px;height:8px;border-radius:50%;background:{pill_fg};'
-            'display:inline-block"></span>'
-            f"{esc(pill_txt)}</span>"
-            '<span style="padding:3px 10px;border-radius:999px;font-size:12px;'
-            'background:rgba(255,152,0,.16);color:#ef6c00">'
-            f"待结算 {pending_total} 笔</span>"
-            + (
-                '<span style="padding:3px 10px;border-radius:999px;font-size:12px;'
-                'background:rgba(128,128,128,.18);color:inherit;opacity:.85" '
-                'title="那段时间没有采集到开奖记录，这笔注等不到结果，已不计入待开奖">'
-                f"无法结算 {unresolved_total} 笔</span>"
-                if unresolved_total > 0
-                else ""
-            )
-            + '<span style="padding:3px 10px;border-radius:999px;font-size:12px;'
-            'background:rgba(128,128,128,.14);color:inherit">'
-            f"今日 {today_bets} 笔 · "
-            f'<b style="color:{money_color(today_profit)}">'
-            f'{"+" if today_profit >= 0 else ""}{today_profit}</b> 魔力</span>'
-            f'<span style="font-size:12px;opacity:.7">最近更新 {esc(upd_short)}</span>'
-            "</div>"
-        )
-        if halted and halt_reason:
-            status_html += (
-                '<div style="margin-top:8px;font-size:12px;color:#ef6c00">'
-                f"停盘原因：{esc(halt_reason)}</div>"
-            )
-        elif stop_loss_hit or take_profit_hit:
-            status_html += (
-                '<div style="margin-top:8px;font-size:12px;color:#ef6c00">'
-                + (
-                    "已触及当日止损线，本轮起只采集开奖与结算、不再下注（次日自动恢复）。"
-                    if stop_loss_hit
-                    else "已触及当日止盈线，本轮起只采集开奖与结算、不再下注（次日自动恢复）。"
-                )
-                + "</div>"
-            )
-        elif last_err:
-            status_html += (
-                '<div style="margin-top:8px;font-size:12px;color:#ef6c00">'
-                f"最近错误：{esc(last_err[:160])}</div>"
-            )
-
-        # ---- 本轮建议：结论（玩法+金额）→ 依据 chips → 一行提醒 ----
-        sug = last.get("suggestion") if isinstance(last, dict) else None
-        sug = sug if isinstance(sug, dict) else {}
-        play_name = str(sug.get("play_name") or "").strip()
-        bet_amount = sug.get("amount")
-        if play_name and bet_amount:
-            chips: List[str] = []
-            reason = str(sug.get("reason") or "").strip()
-            if reason:
-                chips.append(reason)
-            if sug.get("expected_net") is not None:
-                try:
-                    chips.append(f"期望净收益 {float(sug['expected_net']):+.0f} 魔力")
-                except (TypeError, ValueError):
-                    pass
-            chips_html = "".join(
-                '<span style="padding:2px 9px;border-radius:8px;font-size:12px;'
-                'background:rgba(128,128,128,.14);color:inherit">'
-                + esc(c)
-                + "</span>"
-                for c in chips
-            )
-            suggestion_html = (
-                '<div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap">'
-                f'<span style="font-size:24px;font-weight:700;line-height:1.2">'
-                f"{esc(play_name)}</span>"
-                f'<span style="font-size:14px;opacity:.8">{esc(str(bet_amount))} 魔力</span>'
-                "</div>"
-                f'<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">'
-                f"{chips_html}</div>"
-                '<div style="font-size:12px;opacity:.7;margin-top:8px">'
-                "遗漏 ≠ 会出：骰子每局独立，久未开并不代表更容易开。</div>"
-            )
-        else:
-            notice = str(
-                last.get("notice") or self._last_error or "本轮还没有执行记录"
-            )
-            suggestion_html = (
-                '<div style="font-size:13px;line-height:1.7;opacity:.85">'
-                f"{esc(notice)}</div>"
-            )
-
-        # ---- 风险声明：默认折叠，把首屏留给决策信息 ----
-        risk_text = (
-            f"{summary.get('disclaimer') or ''}\n\n{summary.get('ban_note') or ''}"
-        ).strip()
-        risk_html = (
-            "<details>"
-            '<summary style="cursor:pointer;font-size:13px;opacity:.85">'
-            "展开风险声明</summary>"
-            '<div style="font-size:12px;line-height:1.8;opacity:.8;max-width:68ch;'
-            'margin-top:8px;white-space:pre-wrap">'
-            f"{esc(risk_text)}</div></details>"
-        )
-
-        stat_meta = (
-            f"样本 {int(summary.get('sample_size') or 0)} 期 · "
-            f"{str(summary.get('sample_hint') or '')}"
-        )
-        elements = [
-            self._card("运行状态", [{"component": "VCardText", "html": status_html}]),
-            self._card("账户", [{"component": "VCardText", "html": account_html}]),
-            self._card(
-                "战绩（今日 / 本周 / 本月 / 年度）",
-                [{"component": "VCardText", "html": periods_html}],
-            ),
-            self._card("本轮建议", [{"component": "VCardText", "html": suggestion_html}]),
-            self._card("逐把开奖结果", [{"component": "VCardText", "html": recent_html}]),
-            self._card(
-                "命中统计",
-                [
-                    {"component": "VCardText", "text": stat_meta},
-                    {"component": "VCardText", "html": stat_table},
-                ],
-            ),
-            self._card(
-                "返还率对照",
-                [
-                    {
-                        "component": "VCardText",
-                        "text": "决策依据：返还率 < 100% 即长期负期望。",
-                    },
-                    {"component": "VCardText", "html": rate_table},
-                ],
-            ),
-            self._card("风险声明", [{"component": "VCardText", "html": risk_html}]),
-        ]
-        return elements
+        except Exception as exc:  # 兜底：渲染异常也绝不返回空白/非法组件树
+            self._log("error", f"构建详情页失败：{exc}")
+            return [
+                {
+                    "component": "VCard",
+                    "props": {"variant": "tonal", "class": "mb-4"},
+                    "content": [
+                        {
+                            "component": "VCardText",
+                            "text": f"详情页渲染失败：{exc}",
+                        }
+                    ],
+                }
+            ]
 
     def get_api(self) -> List[dict]:
         """只读接口为主；手动触发接口也不直接下注，只生成建议。"""
@@ -2410,16 +1726,20 @@ class Sbzbjz(_PluginBase):
             return 0
         username = str((store.profile() or {}).get("username") or "")
         # 主路径：按开奖结果离线判定（含早先被「放弃网络轮询」的积压注）。
-        settled = self._settle_offline(store)
+        # 离线结算纯本地内存、不发请求，**单独计数**，不占用网络抓取配额：
+        # 否则积压多时一批离线结算就能把 SETTLE_MAX_PER_ROUND 吃满，导致本轮
+        # 一次网络补结算都不做；反过来，离线结算再多也不该把网络循环饿死。
+        offline_settled = self._settle_offline(store)
+        net_settled = 0
         for item in store.pending_settle():
             tid = int(item.get("tid") or 0)
             if tid <= 0:
                 continue
-            if settled >= SETTLE_MAX_PER_ROUND:
-                # 积压较多时分批补，剩下的下一轮继续（帖子开奖后不会再变）
+            if net_settled >= SETTLE_MAX_PER_ROUND:
+                # 网络补结算按「自身抓取次数」限制；积压多时分批，剩下下一轮继续。
                 self._log(
                     "info",
-                    f"本轮已补结算 {settled} 笔，剩余待结算留到下一轮",
+                    f"本轮已网络补结算 {net_settled} 笔，剩余待结算留到下一轮",
                 )
                 break
             # 只认**自己那一楼**的评分：同帖别人的评分（本插件经常和别人一起押）
@@ -2498,12 +1818,13 @@ class Sbzbjz(_PluginBase):
                 continue
             # record_settle 内部会同步 day/totals 并把线程置为 ST_SETTLED
             store.record_settle(tid, result[0], result[1])
-            settled += 1
+            net_settled += 1
             self._log("info", f"帖子 {tid} 已结算：{result[0]} {result[1]} 魔力")
             # 只在真正中奖时推一条；输的那局静默，避免每局都响一次。
             if result[0] == "win":
                 self._notify_win(item, result[1], store=store)
-        return settled
+        # 返回总结算笔数 = 离线结算 + 网络补结算（对外口径不变）。
+        return offline_settled + net_settled
 
     def _settle_by_history(self, store=None) -> int:
         """按**已采集到的开奖结果**直接判定输赢，不依赖站点评分。
@@ -2527,6 +1848,10 @@ class Sbzbjz(_PluginBase):
         drawn = self._drawn_map(store)
         if not drawn:
             return 0
+        # 同 tid 的开奖时间映射，用于安全校验：真机上偶有「远古同名 tid」——
+        # 若某条历史记录带开奖时间且**早于**本注的下注时间，它绝不可能是本注的
+        # 结果，必须跳过，否则会把一笔新注错判成败、污染账目。
+        drawn_at = self._drawn_time_map(store)
         # 老账里可能存的是中文玩法（「豹子」「顺子」），统一成 dice 的键再比。
         alias = {"豹子": dice.BAOZI, "顺子": dice.SHUNZI, "大": "da", "小": "xiao"}
         settled = 0
@@ -2537,6 +1862,16 @@ class Sbzbjz(_PluginBase):
             actual = drawn.get(tid)
             if actual is None:
                 # 这一期开奖结果还没采到，留给帖子评分路径/下一轮。
+                continue
+            # 安全校验：历史开奖时间若明确早于下注时间，说明这是远古同名 tid，
+            # 不是本注的结果，跳过（不落任何账，留给按时间匹配路径处理）。
+            bet_ts = self._parse_ts_local(item.get("bet_at"))
+            draw_ts = drawn_at.get(tid)
+            if bet_ts is not None and draw_ts is not None and draw_ts < bet_ts:
+                self._log(
+                    "debug",
+                    f"帖子 {tid} 的历史开奖时间早于下注时间，疑似远古同名 tid，跳过",
+                )
                 continue
             play = str(item.get("play") or "").strip()
             play = alias.get(play, play)
@@ -2581,6 +1916,31 @@ class Sbzbjz(_PluginBase):
             if tid > 0 and play:
                 drawn[tid] = play
         return drawn
+
+    @classmethod
+    def _drawn_time_map(cls, store) -> dict[int, datetime]:
+        """``tid -> 开奖时间`` 的映射（只收明确带开奖时间的记录）。
+
+        用于 ``_settle_by_history`` 的安全校验：只有当某 tid 的开奖时间明确落在
+        本注下注时间之后，才认定它是本注的结果。没有开奖时间的记录不进映射，
+        因此不影响仅凭 tid 命中的历史数据。
+        """
+        try:
+            history = store.history()
+        except Exception:
+            return {}
+        out: dict[int, datetime] = {}
+        for rec in history or []:
+            try:
+                tid = int(rec.get("tid") or 0)
+            except (TypeError, ValueError):
+                continue
+            if tid <= 0:
+                continue
+            ts = cls._parse_ts_local(rec.get("at") or rec.get("time"))
+            if ts is not None:
+                out[tid] = ts
+        return out
 
     @staticmethod
     def _parse_ts_local(value: Any) -> datetime | None:
@@ -3153,10 +2513,13 @@ class Sbzbjz(_PluginBase):
             return self._finish(out, False, f"请求配额已用尽：{exc}")
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
-            try:
-                store.record_error(message)
-            except Exception:
-                pass
+            # store 可能在本轮进行中被并发保存配置置空（self._store 已被快照到局部量，
+            # 但局部量本身也可能在异常发生前就被外部改成 None），调用前必须判空。
+            if store is not None:
+                try:
+                    store.record_error(message)
+                except Exception:
+                    pass
             self._log("error", f"轮次异常：{message}\n{traceback.format_exc()[-800:]}")
             try:
                 failures = int(store.summary().get("consecutive_failures") or 0)
