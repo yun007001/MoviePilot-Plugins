@@ -391,7 +391,7 @@ def build_form(
             "title": G_SCHED + "开奖窗口（±分钟）",
             "type": "number",
             "default": values["draw_window"],
-            "tooltip": "围绕整点与半点前后各 N 分钟抓取。默认 ±12 覆盖实测开奖时间",
+            "tooltip": "围绕整点与半点前后各 N 分钟抓取。默认 ±10 覆盖实测开奖时间",
         },
         {
             "id": "cron",

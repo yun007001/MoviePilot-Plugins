@@ -1269,8 +1269,11 @@ class TestSchedule(unittest.TestCase):
     def test_window_boundaries_and_outside(self) -> None:
         self.assertTrue(sbzbjz._in_draw_window(datetime(2026, 12, 5, 8, 0)))
         self.assertTrue(sbzbjz._in_draw_window(datetime(2026, 12, 5, 8, 30)))
-        self.assertTrue(sbzbjz._in_draw_window(datetime(2026, 12, 5, 8, 18)))  # 30-12
-        self.assertTrue(sbzbjz._in_draw_window(datetime(2026, 12, 5, 8, 42)))  # 30+12
+        self.assertTrue(sbzbjz._in_draw_window(datetime(2026, 12, 5, 8, 20)))  # 30-10
+        self.assertTrue(sbzbjz._in_draw_window(datetime(2026, 12, 5, 8, 40)))  # 30+10
+        # 默认 ±10：11 分已在窗口外（旧默认 ±12 会误判为在内）
+        self.assertFalse(sbzbjz._in_draw_window(datetime(2026, 12, 5, 8, 19)))
+        self.assertFalse(sbzbjz._in_draw_window(datetime(2026, 12, 5, 8, 41)))
         self.assertFalse(sbzbjz._in_draw_window(datetime(2026, 12, 5, 8, 15)))
         self.assertFalse(sbzbjz._in_draw_window(datetime(2026, 12, 5, 8, 45)))
 
@@ -1289,6 +1292,17 @@ class TestSchedule(unittest.TestCase):
         self.assertEqual(plugin._cron, "")
         self.assertEqual(plugin._poll_minutes, sbzbjz.DEFAULT_POLL_MINUTES)
         self.assertEqual(plugin._draw_window, sbzbjz.DEFAULT_DRAW_WINDOW)
+
+    def test_legacy_draw_window_12_migrates_to_new_default(self) -> None:
+        """存量配置里的旧默认 ±12 视为未自定义，升级后落到新的 ±10。"""
+        plugin = sbzbjz.Sbzbjz()
+        plugin._apply_config({"draw_window": sbzbjz.LEGACY_DRAW_WINDOW})
+        self.assertEqual(plugin._draw_window, sbzbjz.DEFAULT_DRAW_WINDOW)
+        self.assertEqual(sbzbjz.DEFAULT_DRAW_WINDOW, 10)
+        # 用户显式设置的非默认值（如 8）应原样保留
+        plugin2 = sbzbjz.Sbzbjz()
+        plugin2._apply_config({"draw_window": 8})
+        self.assertEqual(plugin2._draw_window, 8)
 
     def test_custom_cron_kept_and_bounds_applied(self) -> None:
         plugin = sbzbjz.Sbzbjz()

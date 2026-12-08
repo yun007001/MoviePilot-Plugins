@@ -58,7 +58,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.43"
+__version__ = "0.2.44"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -141,7 +141,10 @@ DEFAULT_MAX_REQUESTS_PER_DAY = 1200
 #: 因此调度用「每 N 分钟唤醒 + 只在上两个时刻附近真正抓取」，
 #: 取代原先写死的 ``*/30 * * * *``——后者会在 08:30 去抓 08:32 才开的奖。
 DEFAULT_POLL_MINUTES = 5
-DEFAULT_DRAW_WINDOW = 12
+DEFAULT_DRAW_WINDOW = 10
+#: 老版本默认窗口（±12）。与 LEGACY_CRON 同理：值等于旧默认即视为「未自定义」，
+#: 升级后自动迁移到新的 ±10，避免存量配置被旧默认值卡住、改了默认却不生效。
+LEGACY_DRAW_WINDOW = 12
 #: 老版本存下来的默认值，视作「未自定义」，自动迁移到窗口调度。
 LEGACY_CRON = "*/30 * * * *"
 #: 整点/半点两个锚点，窗口围绕它们展开。
@@ -789,6 +792,9 @@ class Sbzbjz(_PluginBase):
         self._draw_window = _as_int(
             cfg.get("draw_window"), DEFAULT_DRAW_WINDOW, minimum=1
         )
+        # 旧默认 ±12 视作「未自定义」，升级后自动落到新的 ±10（同 LEGACY_CRON 处理）。
+        if self._draw_window == LEGACY_DRAW_WINDOW:
+            self._draw_window = DEFAULT_DRAW_WINDOW
         self._draw_window = min(self._draw_window, 15)
         cron = str(cfg.get("cron") or "").strip()
         # 老配置里存的默认值等价于「没自定义」，静默迁移到窗口调度，
