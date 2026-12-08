@@ -494,8 +494,8 @@ def _period_card(name: str, block: dict) -> str:
 # ==========================================================================
 
 def _trend_strip(history: Sequence[dict]) -> str:
-    """最近最多 30 期色块条（旧→新），右侧极简图例。"""
-    recent = list(history[:30])
+    """最近最多 100 期色块条（旧→新），右侧极简图例。"""
+    recent = list(history[:100])
     recent.reverse()  # 旧 → 新
     blocks = []
     for rec in recent:
@@ -565,7 +565,7 @@ def _recent_row(rec: dict) -> str:
 
 
 def _recent_panel(history: Sequence[dict]) -> str:
-    rows = [_recent_row(rec) for rec in history[:15]]
+    rows = [_recent_row(rec) for rec in history[:50]]
     body = "".join(rows) if rows else (
         f'<div style="opacity:.6;font-size:13px;padding:8px 0">暂无开奖记录</div>'
     )

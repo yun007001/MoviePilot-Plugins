@@ -57,7 +57,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.40"
+__version__ = "0.2.41"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -575,9 +575,11 @@ class Sbzbjz(_PluginBase):
         # 站点整站都不渲染 formhash 时置 True，之后直接用空令牌下注，
         # 省掉每注 3-4 次白跑的请求（那 80 秒延迟会让帖子先被自动锁定）
         self._formhash_absent: bool = False
-        # 样本补齐时缓存的待解析 tid 队列：翻页发现一次，跨轮次慢慢啃，
+        # 样本补齐时缓存的待解析 (tid, forumid) 队列：翻页发现一次，跨轮次慢慢啃，
         # 避免每轮都重翻 20 页列表被限速拖到“一辈子凑不齐 250 条”。
-        self._tids_backlog: List[int] = []
+        # 存成 (tid, forumid) 元组，抓详情时按帖子**真实所属板块**传参，
+        # 多板块配置下不会再把所有帖子都当成第 0 个板块去抓。
+        self._tids_backlog: List[Tuple[int, int]] = []
 
     # ======================================================================
     # 生命周期
@@ -1046,6 +1048,59 @@ class Sbzbjz(_PluginBase):
     # 页面 / API / 定时 / 命令
     # ======================================================================
 
+    def _cookie_warning_card(self, reason: str = "") -> dict:
+        """构造一张「Cookie 可能已失效」的显眼警告卡片（V3 合法：顶层 VCard）。
+
+        设计要求 VAlert 卡片：这里用一张 ``variant="error"`` 的 VCard 包一个
+        VAlert 组件，既是显眼红卡，又不破坏「顶层元素一律 VCard」的 V3 渲染边界。
+        """
+        detail = ("；" + reason) if reason else ""
+        return {
+            "component": "VCard",
+            "props": {"variant": "tonal", "color": "error", "class": "mb-4"},
+            "content": [
+                {
+                    "component": "VAlert",
+                    "props": {
+                        "type": "error",
+                        "variant": "tonal",
+                        "icon": "mdi-alert-octagon",
+                        "title": "警告：当前 Cookie 可能已失效，请重新登录",
+                        "text": "抓取到的页面疑似站点登录页，采集与下注都会失败。"
+                        "请到「站点管理」重新登录以刷新 Cookie。" + detail,
+                    },
+                }
+            ],
+        }
+
+    def _detect_cookie_invalid(self) -> str:
+        """在「无任何历史数据」时试探性抓一次首页，判断是否已落到登录页。
+
+        仅当拿不到历史（``history`` 为空）时才有意义：正常已登录运行必然采到
+        过开奖记录。抓回的页面若带明显登录页特征（``登录`` 字样），返回一句
+        原因串；否则返回空串。全程吞掉所有异常——详情页渲染绝不能因探测失败而崩。
+        """
+        client = self._client
+        if client is None:
+            return ""
+        try:
+            page = client.fetch_home()
+        except Exception:
+            return ""
+        text = page or ""
+        if not text:
+            return ""
+        # 已登录页通常带「退出/欢迎回来/积分」等；登录页则满屏「登录」。
+        if "登录" in text and (
+            "takelogin" in text.lower()
+            or "login.php" in text.lower()
+            or "用户名" in text
+            or "密码" in text
+            or "还没有账号" in text
+        ):
+            return "首页返回了登录页特征字符（出现「登录」字样）"
+        return ""
+
     def get_page(self) -> List[dict]:
         """详情页面：账户（用户名/魔力值）+ 周期战绩矩阵 + 本轮决策建议 +
         近期开奖走势 + 命中统计 + 返还率对照 + 风险声明。
@@ -1058,6 +1113,10 @@ class Sbzbjz(_PluginBase):
             history = self._store.history() if self._store is not None else []
         except Exception:
             history = []
+        # Cookie 失效监测：history 为空时抓首页探一次，若返回登录页就置顶红警。
+        cookie_alert = ""
+        if not history:
+            cookie_alert = self._detect_cookie_invalid()
         try:
             summary = strategy.summarize(history, self._window)
             state = self._store.summary() if self._store is not None else {}
@@ -1069,7 +1128,7 @@ class Sbzbjz(_PluginBase):
             state, profile, periods = {}, {}, {}
 
         try:
-            return ui.build_page(
+            cards = ui.build_page(
                 history=history,
                 summary=summary,
                 state=state,
@@ -1084,6 +1143,9 @@ class Sbzbjz(_PluginBase):
                 enabled=bool(self._enabled),
                 last_error=str(self._last_error or ""),
             )
+            if cookie_alert:
+                cards = [self._cookie_warning_card(cookie_alert)] + list(cards)
+            return cards
         except Exception as exc:  # 兜底：渲染异常也绝不返回空白/非法组件树
             self._log("error", f"构建详情页失败：{exc}")
             return [
@@ -1515,11 +1577,11 @@ class Sbzbjz(_PluginBase):
         except Exception:
             pass
 
-    def _ensure_formhash(self, tid: int, client=None) -> str:
+    def _ensure_formhash(self, tid: int, client=None, forumid: Optional[int] = None) -> str:
         """拿到本次回帖可用的 ``formhash``；实在拿不到返回空串。
 
         查找顺序：内存缓存 → **回复表单页**（``?action=reply``）→ 帖子详情页 →
-        首页/控制面板兜底。
+        首页/控制面板兜底。``forumid`` 为该帖真实所属板块，缺省时退回第一个配置板块。
 
         为什么把回复表单页放第一位：NexusPHP 只在**真正带表单**的页面上渲染
         ``formhash``。2026-12-05 在实站日志里连了十几轮：
@@ -1546,10 +1608,11 @@ class Sbzbjz(_PluginBase):
         if client is None:
             return ""
 
+        fid = int(forumid) if forumid is not None else int(self._forumids[0])
         hints: List[str] = []
         attempts: List[tuple[str, Callable[[], str]]] = [
-            ("回复页", lambda: client.fetch_reply_page(key, forumid=self._forumids[0])),
-            ("帖子页", lambda: client.fetch_thread(key, forumid=self._forumids[0])),
+            ("回复页", lambda: client.fetch_reply_page(key, forumid=fid)),
+            ("帖子页", lambda: client.fetch_thread(key, forumid=fid)),
         ]
         for path in FORMHASH_FALLBACK_PATHS:
             attempts.append((path, lambda p=path: client.fetch_home(path=p)))
@@ -1583,8 +1646,8 @@ class Sbzbjz(_PluginBase):
         self._formhash_absent = True
         return ""
 
-    def _pick_open_target(self, client=None) -> int:
-        """**现抓**板块列表，返回此刻唯一还能下注的帖子 id；没有则 0。
+    def _pick_open_target(self, client=None) -> Tuple[int, int]:
+        """**现抓**板块列表，返回此刻唯一还能下注的帖子 ``(tid, forumid)``；没有则 ``(0, 0)``。
 
         为什么不能复用本轮早先的候选：帖子到点会被自动锁定，而本轮扫描
         用的列表/详情页可能是几分钟前抓的。2026-12-05 的日志实证——
@@ -1594,26 +1657,30 @@ class Sbzbjz(_PluginBase):
 
         所以下注前必须重新看一次列表：含「本轮开奖」且**没有**骰子结果的那一行
         才是正在收注的帖子（开奖即锁帖并补上 ``【 大 6,4,6 】``）。
+
+        多板块：**遍历 ``self._forumids`` 所有板块列表**，而不只是第 0 个，
+        否则只配置了第二个板块时永远找不到可下注帖；命中即返回它所属的 forumid。
         """
         client = client if client is not None else self._client
         if client is None:
-            return 0
-        try:
-            raw = client.fetch_list(self._forumids[0], page=0)
-        except (AuthError, QuotaExceeded):
-            raise
-        except Exception as exc:
-            self._log("warning", f"现抓列表页失败，改用本轮扫描结果：{exc}")
-            return 0
-        tid = parsers.parse_open_target(raw)
-        if tid:
-            self._log("info", f"现抓列表确认可下注帖：{tid}")
-        else:
-            self._log("warning", "现抓列表里没有可下注帖（本轮都已开奖/锁定）")
-        return tid
+            return 0, 0
+        for forumid in self._forumids:
+            try:
+                raw = client.fetch_list(int(forumid), page=0)
+            except (AuthError, QuotaExceeded):
+                raise
+            except Exception as exc:
+                self._log("warning", f"现抓板块 {forumid} 列表页失败，改看下一个板块：{exc}")
+                continue
+            tid = parsers.parse_open_target(raw)
+            if tid:
+                self._log("info", f"现抓板块 {forumid} 列表确认可下注帖：{tid}")
+                return int(tid), int(forumid)
+        self._log("warning", "现抓列表里没有可下注帖（本轮都已开奖/锁定）")
+        return 0, 0
 
-    def _find_pending_target(self, candidates, client=None) -> int:
-        """按列表顺序确认「尚未开奖、可下注」的帖子，返回 tid；找不到返回 0。
+    def _find_pending_target(self, candidates, client=None) -> Tuple[int, int]:
+        """按列表顺序确认「尚未开奖、可下注」的帖子，返回 ``(tid, forumid)``；找不到返回 ``(0, 0)``。
 
         为什么需要这层兜底：``_scan_thread`` 只在本轮**预算内**扫到的帖子里
         记录 bet_targets，而待扫队列是 ``random.shuffle`` 过的。样本一多，
@@ -1622,13 +1689,31 @@ class Sbzbjz(_PluginBase):
 
         这里按列表页顺序（最新在前）补确认最多 3 条，命中即返回，并顺手缓存
         formhash，真正回帖时不必再请求一次。
+
+        ``candidates`` 既接受 ``(tid, forumid)`` 元组，也接受裸 ``tid``
+        （裸 tid 时 forumid 退回第一个配置板块）。
         """
         client = client if client is not None else self._client
         if client is None:
-            return 0
-        for tid in [int(t) for t in list(candidates or [])[:3] if int(t) > 0]:
+            return 0, 0
+        normalized: List[Tuple[int, int]] = []
+        for item in list(candidates or [])[:3]:
+            if isinstance(item, (tuple, list)) and len(item) >= 2:
+                try:
+                    tid_v, fid_v = int(item[0]), int(item[1])
+                except (TypeError, ValueError):
+                    continue
+            else:
+                try:
+                    tid_v = int(item)
+                except (TypeError, ValueError):
+                    continue
+                fid_v = int(self._forumids[0])
+            if tid_v > 0:
+                normalized.append((tid_v, fid_v))
+        for tid, fid in normalized:
             try:
-                raw = client.fetch_thread(tid, forumid=self._forumids[0])
+                raw = client.fetch_thread(tid, forumid=fid)
             except (AuthError, QuotaExceeded):
                 raise
             except Exception as exc:
@@ -1640,8 +1725,8 @@ class Sbzbjz(_PluginBase):
                 self._formhash_cache[0] = formhash
             if parsers.looks_pending(raw):
                 self._log("info", f"兜底找到可下注帖 {tid}（尚未开奖）")
-                return tid
-        return 0
+                return tid, fid
+        return 0, 0
 
     def _finish(self, out: Dict[str, Any], ok: bool, message: str) -> Dict[str, Any]:
         out["ok"] = bool(ok)
@@ -1663,19 +1748,31 @@ class Sbzbjz(_PluginBase):
         )
         return out
 
-    def _discover_tids(self, pages: int | None = None, store=None, client=None) -> List[int]:
+    def _discover_tids(
+        self, pages: int | None = None, store=None, client=None
+    ) -> List[Tuple[int, int]]:
         """列表页只负责发现 tid，绝不在这里解析骰子。
 
         首次补样本时会临时多翻几页；平时只翻配置页数，省请求。
+
+        Returns:
+            ``[(tid, forumid), ...]``——发现每个 TID 的同时把它所属的板块 ID
+            一并绑定。多板块配置下，后续抓详情 / 结算 / 回帖都必须用**这个
+            帖子真实所属的 forumid**，而不是硬编码第 0 个板块，否则详情 URL
+            里的 ``fid`` 会与帖子真实板块对不上（站点按板块过滤会抓空）。
         """
         client = client if client is not None else self._client
         if client is None:
             return []
-        ordered: List[int] = []
+        ordered: List[Tuple[int, int]] = []
         seen: set[int] = set()
         page_limit = max(1, int(pages if pages is not None else self._max_pages))
         req_limit = int(self._max_requests_per_day)
+        # 连续「有帖子链接但都不是骰子帖」的页数。允许中间零星夹着公告/非骰子帖，
+        # 只有连续 MISS 达到阈值才判定真的翻过了骰子帖区域，停止翻页。
+        MAX_CONSECUTIVE_MISS = 5
         for forumid in self._forumids:
+            consecutive_miss = 0
             for page in range(0, page_limit):
                 if self._stop_event.is_set():
                     break
@@ -1697,14 +1794,34 @@ class Sbzbjz(_PluginBase):
                     refs = parsers.extract_thread_refs(
                         raw, self._thread_pattern, require_text="本轮开奖"
                     )
-                except parsers.ParseError as exc:
-                    # 这一页一条「本轮开奖」帖都没有 = 已经翻到尽头，别再往下翻。
-                    self._log("info", f"板块 {forumid} 第 {page} 页无骰子帖，停止翻页")
-                    break
+                except parsers.ParseError:
+                    # 区分两种「没抽到骰子帖」：
+                    # 1) 整页连一条帖子链接都没有 = 真的翻到尽头，立即停。
+                    # 2) 页面还有帖子链接、只是这一页恰好全是公告/非骰子帖——可能是
+                    #    骰子帖之间夹了零星置顶，不该立刻停，累计连续失败到阈值再停。
+                    try:
+                        parsers.extract_tids(raw, self._thread_pattern)
+                    except parsers.ParseError:
+                        self._log("info", f"板块 {forumid} 第 {page} 页已到尽头（无帖子链接），停止翻页")
+                        break
+                    consecutive_miss += 1
+                    self._log(
+                        "info",
+                        f"板块 {forumid} 第 {page} 页无骰子帖（连续 {consecutive_miss}"
+                        f"/{MAX_CONSECUTIVE_MISS}），继续翻页",
+                    )
+                    if consecutive_miss >= MAX_CONSECUTIVE_MISS:
+                        self._log(
+                            "info",
+                            f"板块 {forumid} 连续 {MAX_CONSECUTIVE_MISS} 页无骰子帖，停止翻页",
+                        )
+                        break
+                    continue
+                consecutive_miss = 0
                 for tid, _title in refs:
                     if tid not in seen:
                         seen.add(tid)
-                        ordered.append(tid)
+                        ordered.append((tid, int(forumid)))
         return ordered
 
     def _settle_pending(self, store=None, client=None) -> int:
@@ -1749,10 +1866,11 @@ class Sbzbjz(_PluginBase):
                 play = str(item.get("play") or "").strip()
                 amount = int(item.get("bet") or 0)
                 bet_text = f"{play} {amount}".strip() if play else ""
+            fid = self._forumid_of(item)
             try:
                 raw = client.fetch_thread(
                     tid,
-                    forumid=self._forumids[0],
+                    forumid=fid,
                     timeout=SETTLE_FETCH_TIMEOUT,
                     max_retry=SETTLE_FETCH_RETRY,
                 )
@@ -1791,7 +1909,7 @@ class Sbzbjz(_PluginBase):
                         page_raw = client.fetch_thread(
                             tid,
                             page=page,
-                            forumid=self._forumids[0],
+                            forumid=fid,
                             timeout=SETTLE_FETCH_TIMEOUT,
                             max_retry=SETTLE_FETCH_RETRY,
                         )
@@ -1898,6 +2016,20 @@ class Sbzbjz(_PluginBase):
         if settled:
             self._log("info", f"按开奖结果结算 {settled} 笔")
         return settled
+
+    def _forumid_of(self, item: Dict[str, Any]) -> int:
+        """取一条帖子记录里落盘的 ``forumid``；没有则退回第一个配置板块。
+
+        多板块配置下，结算 / 补抓要把请求发往帖子**真实所属**的板块，
+        否则 URL 里的 ``fid`` 与帖子板块不符，站点按板块过滤会返回空页。
+        """
+        try:
+            fid = int((item or {}).get("forumid") or 0)
+        except (TypeError, ValueError):
+            fid = 0
+        if fid <= 0:
+            fid = int(self._forumids[0]) if self._forumids else 0
+        return fid
 
     @staticmethod
     def _drawn_map(store) -> dict[int, str]:
@@ -2098,14 +2230,26 @@ class Sbzbjz(_PluginBase):
         except Exception:
             pass
 
-    def _scan_thread(self, tid: int, out: Dict[str, Any], store=None, client=None) -> None:
-        """详情页解析：formhash、骰子、结算。解析失败只记错误，不猜值。"""
+    def _scan_thread(
+        self,
+        tid: int,
+        out: Dict[str, Any],
+        store=None,
+        client=None,
+        forumid: Optional[int] = None,
+    ) -> None:
+        """详情页解析：formhash、骰子、结算。解析失败只记错误，不猜值。
+
+        ``forumid`` 为帖子真实所属板块，抓详情时透传给 client，保证 URL 里的
+        ``fid`` 与该帖板块一致；缺省（None）时退回第一个配置板块以兼容旧调用。
+        """
         store = store if store is not None else self._store
         client = client if client is not None else self._client
         if store is None or client is None:
             return
+        fid = int(forumid) if forumid is not None else int(self._forumids[0])
         try:
-            raw = client.fetch_thread(tid, forumid=self._forumids[0])
+            raw = client.fetch_thread(tid, forumid=fid)
         except (AuthError, QuotaExceeded):
             raise
         except Exception as exc:
@@ -2146,10 +2290,12 @@ class Sbzbjz(_PluginBase):
                 self._log("debug", f"帖子 {tid} 尚未开奖，保留待下轮再抓")
                 # 尚未开奖 = 正在接受下注，是本轮唯一合法的回帖目标。
                 draw_at = parsers.extract_draw_time(raw) or _fmt_dt(_now())
-                out["bet_targets"].append((draw_at, tid))
+                out["bet_targets"].append((draw_at, tid, fid))
                 return
             # 真·解析失败（页面有【】但格式对不上）：用 ST_FAILED 暴露出来。
-            store.upsert_thread(tid, status=ST_FAILED, parse_error=str(exc)[:200])
+            store.upsert_thread(
+                tid, status=ST_FAILED, parse_error=str(exc)[:200], forumid=fid
+            )
             store.record_error(f"骰子解析失败 tid={tid}: {exc}")
             self._log("warning", f"帖子 {tid} 骰子解析失败：{exc}")
             return
@@ -2160,7 +2306,9 @@ class Sbzbjz(_PluginBase):
         if store.add_history(tid, roll, play, at=draw_at):
             out["new_records"] = int(out.get("new_records") or 0) + 1
         if store.thread_status(tid) in (None, ST_SEEN):
-            store.upsert_thread(tid, status=ST_PARSED, roll=list(roll), play=play)
+            store.upsert_thread(
+                tid, status=ST_PARSED, roll=list(roll), play=play, forumid=fid
+            )
 
     def _run_round(self, trigger: str = "manual") -> Dict[str, Any]:
         """一轮完整流程。可被 cron / API / 命令调用，互斥且可重复进入。"""
@@ -2233,6 +2381,19 @@ class Sbzbjz(_PluginBase):
             if store.auto_recover_halt():
                 self._log("info", "已自动解除「连续失败」停盘，恢复下注与结算")
 
+            # 失败帖自愈：解析失败（ST_FAILED）的帖子若已超过 24 小时仍没成功，
+            # 多半是当时站点返回了半截页/限流空页，被误判成永久失败。给个自愈
+            # 窗口——重置为未处理，让后续轮次重新解析，避免开奖后漏抓整局。
+            try:
+                healed = store.reset_stale_failed(hours=24)
+                if healed:
+                    self._log(
+                        "info",
+                        f"失败帖自愈：{len(healed)} 条超过 24 小时的解析失败帖已重置重试",
+                    )
+            except Exception as exc:
+                self._log("warning", f"失败帖自愈失败：{exc}")
+
             # 每轮**开头**先做一次「离线结算」：只读已采集的开奖结果，零网络请求。
             # 结算原先排在整轮末尾，而一轮扫描在站点限流下可能跑十几分钟，
             # 「待开奖」会长时间不变，装完新版本看起来像没生效。提到开头后，
@@ -2296,20 +2457,20 @@ class Sbzbjz(_PluginBase):
                 if not self._tids_backlog:
                     self._tids_backlog = self._discover_tids(page_limit, client=client)
                     self._log("info", f"样本补齐：列表发现 {len(self._tids_backlog)} 条待解析帖子")
-                tids = self._tids_backlog
-                recent_tids = list(tids)
+                pairs = list(self._tids_backlog)
             else:
-                tids = self._discover_tids(page_limit, client=client)
-                recent_tids = list(tids)
+                pairs = self._discover_tids(page_limit, client=client)
+            # pairs 是 [(tid, forumid), ...]，发现 TID 时已绑定其所属板块。
             # 列表页顺序是「最新帖在前」。留前几个给下注兜底：本轮预算若没扫到
             # 未开奖帖，就靠它们再确认一次，否则会出现「有建议却没地方回帖」。
-            out["recent_tids"] = recent_tids[:5]
-            fresh = [tid for tid in tids if store.thread_status(tid) is None]
+            out["recent_tids"] = pairs[:5]
+            # 只扫从未见过的 tid；同时保留每个 tid 对应的 forumid，逐帖动态传参。
+            fresh = [(tid, fid) for tid, fid in pairs if store.thread_status(tid) is None]
             # 顺序随机，降低被识别为固定脚本的概率；限速由客户端 Throttle 负责
             random.shuffle(fresh)
             out["scanned"] = len(fresh)
             req_limit = int(self._max_requests_per_day)
-            for tid in fresh[:budget]:
+            for tid, fid in fresh[:budget]:
                 if self._stop_event.is_set():
                     self._log("info", "收到停止信号，本轮扫描提前结束")
                     break
@@ -2317,7 +2478,7 @@ class Sbzbjz(_PluginBase):
                 if req_limit > 0 and client.daily_count >= req_limit:
                     self._log("warning", "当日请求配额已用尽，提前结束本轮扫描")
                     break
-                self._scan_thread(tid, out, store=store, client=client)
+                self._scan_thread(tid, out, store=store, client=client, forumid=fid)
                 # 失败即停：连续失败达到阈值立刻终止本轮，不再继续消耗配额与请求。
                 # 之前只在循环结束后判断，会先打满 budget 次失败请求才停，白白浪费一整天额度。
                 if int(store.summary().get("consecutive_failures") or 0) >= max(
@@ -2326,9 +2487,11 @@ class Sbzbjz(_PluginBase):
                     self._log("warning", "连续失败达到上限，提前终止本轮扫描")
                     break
             if bootstrapping:
-                # 只保留仍未解析的 tid；已 parsed/failed 的从队列里剔掉，下轮直接啃剩余。
+                # 只保留仍未解析的 (tid, forumid)；已 parsed/failed 的从队列里剔掉，下轮直接啃剩余。
                 self._tids_backlog = [
-                    t for t in self._tids_backlog if store.thread_status(t) is None
+                    (t, fid)
+                    for (t, fid) in self._tids_backlog
+                    if store.thread_status(t) is None
                 ]
             out["sample_size"] = len(store.history())
             if bootstrapping:
@@ -2371,15 +2534,23 @@ class Sbzbjz(_PluginBase):
                     # 下注目标：本轮发现的「尚未开奖、正在接受下注」的帖子，
                     # 取开奖时间最近（最新）的那一帖。绝不能回复已开奖的历史帖。
                     targets = out.get("bet_targets") or []
-                    # (draw_at, tid) 按开奖时间字符串排序，取最新
-                    scan_target = sorted(targets, key=lambda x: x[0])[-1][1] if targets else 0
+                    # (draw_at, tid, forumid) 按开奖时间字符串排序，取最新 → (tid, forumid)
+                    if targets:
+                        _, scan_target, scan_fid = sorted(targets, key=lambda x: x[0])[-1]
+                    else:
+                        scan_target, scan_fid = 0, 0
                     # **现抓列表**优先：本轮扫描用的页面可能已经过期，帖子早已被锁定。
-                    target = self._pick_open_target(client) or scan_target
+                    # _pick_open_target 遍历所有板块返回 (tid, forumid)。
+                    target, target_fid = self._pick_open_target(client)
+                    if not target:
+                        target, target_fid = scan_target, scan_fid
                     if not target:
                         # 兜底：本轮预算是随机顺序扫的，很可能整轮都没碰到那条
                         # 正在接受下注的新帖。按列表页顺序（最新在前）再确认几条，
                         # 别让「有建议」和「能下注」因为抽样而错开。
-                        target = self._find_pending_target(out.get("recent_tids") or [], client)
+                        target, target_fid = self._find_pending_target(
+                            out.get("recent_tids") or [], client
+                        )
                     if target and store.is_settled_or_submitted(int(target)):
                         # 同一帖只下一次：一帖 = 一期开奖。18:10 已回帖、18:14 又
                         # 抓列表发现它还没开奖，再发一次就是同一期重复押注，白烧
@@ -2403,15 +2574,25 @@ class Sbzbjz(_PluginBase):
                             self._log("warning", f"下注前风控拦截：{reason2}")
                         else:
                             bet_text = str(result.get("bet_text") or "")
+                            # forumid 映射：从 recent_tids 的 (tid, forumid) 里查每个候选帖的板块。
+                            fid_by_tid: Dict[int, int] = {}
+                            for entry in out.get("recent_tids") or []:
+                                if isinstance(entry, (tuple, list)) and len(entry) >= 2:
+                                    try:
+                                        fid_by_tid[int(entry[0])] = int(entry[1])
+                                    except (TypeError, ValueError):
+                                        continue
+                            fid_by_tid[int(target)] = int(target_fid)
                             # 目标帖随时可能到点被自动锁定（站点开奖即锁帖）。
                             # 被锁就换**列表里真实存在的骰子帖**重试，最多顺延两次。
                             # 不能盲目用 tid+1：2026-12-05 日志里 86303 被锁后顺延到
                             # 86304，而 86304 是普通主题帖，差点往无关帖子里回「豹子 813」。
                             dice_tids = sorted(
                                 {
-                                    int(x)
-                                    for x in (out.get("recent_tids") or [])
-                                    if int(x) >= int(target)
+                                    int(entry[0] if isinstance(entry, (tuple, list)) else entry)
+                                    for entry in (out.get("recent_tids") or [])
+                                    if int(entry[0] if isinstance(entry, (tuple, list)) else entry)
+                                    >= int(target)
                                 }
                             )
                             candidates = [int(target)]
@@ -2423,6 +2604,9 @@ class Sbzbjz(_PluginBase):
                             for idx, tid_try in enumerate(candidates):
                                 if idx and store.is_settled_or_submitted(tid_try):
                                     continue
+                                # 默认退回当前目标帖真实所属的板块（而非写死第 0 个板块），
+                                # fid_by_tid 里查不到时也能把请求发往正确板块。
+                                cand_fid = fid_by_tid.get(int(tid_try), int(target_fid) or 0)
                                 formhash = (
                                     self._formhash_cache.get(tid_try)
                                     or self._formhash_cache.get(0)
@@ -2432,11 +2616,12 @@ class Sbzbjz(_PluginBase):
                                     tid_try,
                                     bet_text,
                                     formhash,
-                                    forumid=self._forumids[0],
+                                    forumid=cand_fid,
                                 )
                                 sent, verdict = reply_result(resp, bet_text)
                                 if sent:
                                     target = tid_try
+                                    target_fid = cand_fid
                                     break
                                 last_verdict = verdict
                                 status = getattr(resp, "status", 0)
@@ -2444,15 +2629,18 @@ class Sbzbjz(_PluginBase):
                                 # 令牌类拒绝才值得去找令牌；本站在整站都不渲染
                                 # formhash，所以正常情况下这里一次都不会触发。
                                 if ("来路不明" in verdict or "formhash" in verdict) and not formhash:
-                                    formhash = self._ensure_formhash(tid_try, client)
+                                    formhash = self._ensure_formhash(
+                                        tid_try, client, forumid=cand_fid
+                                    )
                                     if formhash:
                                         resp = client.reply_bet(
                                             tid_try, bet_text, formhash,
-                                            forumid=self._forumids[0],
+                                            forumid=cand_fid,
                                         )
                                         sent, verdict = reply_result(resp, bet_text)
                                         if sent:
                                             target = tid_try
+                                            target_fid = cand_fid
                                             break
                                         last_verdict = verdict
                                 if "锁定" in verdict and idx + 1 < len(candidates):
@@ -2472,13 +2660,15 @@ class Sbzbjz(_PluginBase):
                                 # 面板盈亏和站点真实流水对不上。
                                 store.record_error(f"回帖被拒 tid={target}：{last_verdict}")
                             else:
-                                # 回帖成功之后才记账，失败绝不记成已下注
+                                # 回帖成功之后才记账，失败绝不记成已下注。
+                                # 记上 forumid，供后续结算按帖子真实所属板块抓详情。
                                 store.record_bet(
                                     target,
                                     str(result.get("play") or ""),
                                     int(result.get("amount") or 0),
                                     bet_text=bet_text,
                                 )
+                                store.upsert_thread(target, forumid=int(target_fid))
                                 out["bets"].append(
                                     {
                                         "tid": target,
@@ -2488,7 +2678,7 @@ class Sbzbjz(_PluginBase):
                                 )
                                 self._log(
                                     "info",
-                                    f"已回帖下注：帖子 {target}，{bet_text}，"
+                                    f"已回帖下注：帖子 {target}（板块 {target_fid}），{bet_text}，"
                                     f"formhash {'有' if formhash else '空'}（{verdict}）",
                                 )
                                 if self._mark_notice_read:

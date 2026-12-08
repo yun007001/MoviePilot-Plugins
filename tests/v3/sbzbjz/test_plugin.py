@@ -1668,10 +1668,13 @@ class TestPaging(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_discover_starts_at_page_zero_and_stops_at_empty(self) -> None:
-        tids = self.plugin._discover_tids(20, client=self.client)
-        self.assertEqual(len(tids), 60, "page0/1/2 各 20 帖 = 60 条")
+        pairs = self.plugin._discover_tids(20, client=self.client)
+        self.assertEqual(len(pairs), 60, "page0/1/2 各 20 帖 = 60 条")
         self.assertEqual(self.client.pages, [0, 1, 2, 3], "必须从 page=0 起翻，翻到空页即停")
-        self.assertEqual(tids[0], 1, "最新页（page0）的帖子应排在最前")
+        # 新契约：返回 (tid, forumid) 元组，发现 TID 时同时绑定所属板块。
+        self.assertIsInstance(pairs[0], tuple)
+        self.assertEqual(pairs[0][0], 1, "最新页（page0）的帖子应排在最前")
+        self.assertEqual(pairs[0][1], 71, "forumid 应绑定为该帖所属板块（默认 71）")
 
     def test_bootstrap_reuses_backlog_without_refetching_list(self) -> None:
         p = self.plugin
@@ -2076,6 +2079,140 @@ class TestV0240Enhancements(unittest.TestCase):
         html = self._page_html(elements)
         self.assertNotIn("<b>坏名字</b>", html)
         self.assertIn("&lt;b&gt;", html)
+
+    # ---- 7) record_settle 幂等：同一 TID 重复结算不重复累加盈亏 --------------
+    def test_record_settle_is_idempotent(self) -> None:
+        """连续两次对同一 TID 调用 record_settle，盈亏与流水只能记一次。
+
+        结算有三条路径（离线/网络/轮末扫描）可能对同一笔注各跑一次；若
+        没有幂等闸门，同一笔输赢会被重复记进 totals、ledger、day，账面翻倍。
+        """
+        self.store.record_bet(12001, dice.BAOZI, 1000, bet_text="豹子 1000")
+        before = self.store.totals_snapshot()
+        # 第一次结算：赢 +500
+        self.store.record_settle(12001, "win", 500)
+        after_first = self.store.totals_snapshot()
+        self.assertEqual(int(after_first["profit"]), int(before["profit"]) + 500)
+        self.assertEqual(self.store.thread_status(12001), store.ST_SETTLED)
+        # 第二次结算同一 TID（同样结果 / 甚至换成输）：必须被幂等闸门拦下
+        self.store.record_settle(12001, "win", 500)
+        self.store.record_settle(12001, "lose", -1000)
+        after_second = self.store.totals_snapshot()
+        self.assertEqual(
+            int(after_second["profit"]), int(after_first["profit"]),
+            "重复结算不得再次累加盈亏",
+        )
+        # 流水里该 TID 的结算记录只应有一条
+        settle_rows = [
+            e for e in self.store._state["ledger"]
+            if e.get("kind") == "settle" and int(e.get("tid") or 0) == 12001
+        ]
+        self.assertEqual(len(settle_rows), 1, "重复结算不得重复写入结算流水")
+        # 状态仍是第一次结算的结果（win / +500），未被第二次覆盖
+        thread = self.store.get_thread(12001) or {}
+        self.assertEqual(thread.get("settle"), "win")
+        self.assertEqual(int(thread.get("settle_amount") or 0), 500)
+
+
+# ---------------------------------------------------------------------------
+# 多板块支持：TID 发现时必须绑定其真实所属板块，forumid 要穿透到 fetch_thread
+# ---------------------------------------------------------------------------
+
+
+class _MultiForumClient:
+    """模拟「板块 71 空、板块 72 有一个骰子帖」的多板块站点。
+
+    关键：记录每次 fetch_thread 调用时**实际传入**的 forumid，用来验证多板块
+    修复后请求被发往帖子真实所属的板块，而不是无脑用第一个配置板块。
+    """
+
+    def __init__(self) -> None:
+        self.daily_count = 0
+        #: tid -> 抓详情时传入的 forumid（后写覆盖，多次抓也只关心最后一次）
+        self.thread_forumids: dict[int, int] = {}
+        #: (forumid, page) 抓列表的调用序列
+        self.list_calls: list[tuple[int, int]] = []
+
+    def fetch_list(self, forumid: int, page: int = 0, **_k: object) -> str:
+        self.daily_count += 1
+        self.list_calls.append((int(forumid), int(page)))
+        # 板块 71 没有骰子帖（空页）；板块 72 第 0 页有帖子 9001，其余页空。
+        if int(forumid) == 72 and int(page) == 0:
+            return (
+                "<tr><td>"
+                '<a href="forums.php?action=viewtopic&forumid=72&topicid=9001">'
+                "本轮开奖时间: 2026-12-05 09:00:00</a>"
+                "</td></tr>"
+            )
+        return ""
+
+    def fetch_thread(self, tid: int, page: int = 0, **kwargs: object) -> str:
+        self.daily_count += 1
+        fid = int(kwargs.get("forumid") or 0)
+        self.thread_forumids[int(tid)] = fid
+        # 已开奖帖子：带骰子结果，供扫描正常解析落盘。
+        return "本轮开奖时间: 2026-12-05 08:00:00 【 小 1,1,3 】"
+
+    def fetch_home(self, **_k: object) -> str:
+        self.daily_count += 1
+        return "欢迎回来"
+
+    def reset_daily(self) -> None:
+        self.daily_count = 0
+
+
+class TestMultiForumSupport(unittest.TestCase):
+    """锁定多板块修复：``forumids=[71, 72]`` 时，72 板块帖子的 forumid 必须
+    正确穿透到 ``fetch_thread``，不能退化成第一个配置板块（71）。"""
+
+    def setUp(self) -> None:
+        self.plugin = sbzbjz.Sbzbjz()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = store.Store(self._tmp.name)
+        self.store.load()
+        self.client = _MultiForumClient()
+        self.plugin._enabled = True
+        self.plugin._store = self.store
+        self.plugin._client = self.client
+        self.plugin._notify = False
+        # 显式配置两个板块：71 在前、72 在后。若还写死 forumids[0]，
+        # 抓 72 板块的帖子就会错发到 71，正是本用例要抓的回归点。
+        self.plugin._forumids = [71, 72]
+        # 不进入样本补齐：直接走 _discover_tids 增量发现路径。
+        self.plugin._bootstrap_size = 0
+        self.plugin._max_pages = 2
+        self.plugin._max_threads_per_round = 10
+        self.plugin._max_requests_per_day = 99999
+
+    def tearDown(self) -> None:
+        self.plugin.stop_service()
+        self._tmp.cleanup()
+
+    def test_discover_binds_forumid_to_each_tid(self) -> None:
+        """_discover_tids 必须为 72 板块的帖子绑定 (tid, 72) 而非 (tid, 71)。"""
+        pairs = self.plugin._discover_tids(2, client=self.client)
+        self.assertIn((9001, 72), pairs, f"发现结果应绑定真实板块 72，实际：{pairs}")
+        # 71 板块为空，不该出现 forumid=71 的条目
+        self.assertFalse(
+            any(fid == 71 for _tid, fid in pairs),
+            f"71 板块无帖子，不该产生 forumid=71 的发现项：{pairs}",
+        )
+
+    def test_forumid_penetrates_to_fetch_thread(self) -> None:
+        """配置 forumids=[71,72] 时，72 板块的帖子抓详情必须传 forumid=72。"""
+        self.plugin._run_round("test")
+        self.assertIn(
+            9001,
+            self.client.thread_forumids,
+            "72 板块的帖子 9001 应当被抓取详情",
+        )
+        self.assertEqual(
+            self.client.thread_forumids[9001],
+            72,
+            "抓 9001 详情时必须用其真实所属板块 forumid=72（不能退回 71）",
+        )
+        # 列表页确实遍历到了 72 板块
+        self.assertIn((72, 0), self.client.list_calls, "列表页应遍历到板块 72")
 
 
 if __name__ == "__main__":

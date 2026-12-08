@@ -244,6 +244,55 @@ class Store:
         """是否已处理过（已下注或已结算）。用于列表页快速过滤。"""
         return self.thread_status(tid) in (ST_SUBMITTED, ST_SETTLED)
 
+    def reset_stale_failed(
+        self, hours: int = 24, now: datetime | None = None
+    ) -> list[int]:
+        """把「解析失败已久」的帖子重置为未处理，允许后续轮次重新解析。
+
+        站点偶发的半截页面 / 限流空页会把帖子误标成 ``ST_FAILED`` 永久拉黑，
+        导致开奖后再也不抓、漏掉整局。这里给失败帖一个自愈窗口：``ST_FAILED``
+        且最后一次尝试（``updated_at``，退回 ``created_at``/``bet_at``）距今超过
+        ``hours`` 小时的，把状态清空（``status=None``），``thread_status`` 随之为
+        ``None``，下一轮列表发现后会重新进入解析流程。
+
+        Returns:
+            被重置的 tid 列表（便于上层记日志）。
+        """
+        moment = now or datetime.now(CN_TZ)
+        threshold = moment - timedelta(hours=max(0, int(hours)))
+        reset: list[int] = []
+        with self._lock:
+            for key, item in list(self._state["threads"].items()):
+                if item.get("status") != ST_FAILED:
+                    continue
+                raw_ts = (
+                    item.get("updated_at")
+                    or item.get("created_at")
+                    or item.get("bet_at")
+                    or ""
+                )
+                try:
+                    ts = datetime.fromisoformat(str(raw_ts))
+                except (TypeError, ValueError):
+                    # 时间戳缺失/损坏：保守起见也重置，让它重新试一次。
+                    ts = None
+                if ts is not None:
+                    # 兼容历史数据里不带时区的时间戳，统一按本机时区比较，
+                    # 避免 offset-naive 与 offset-aware 比较抛 TypeError。
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=CN_TZ)
+                    if ts > threshold:
+                        continue
+                item.pop("status", None)
+                item.pop("parse_error", None)
+                item["updated_at"] = _now_iso()
+                self._state["threads"][key] = item
+                try:
+                    reset.append(int(item.get("tid") or key))
+                except (TypeError, ValueError):
+                    continue
+        return reset
+
     def upsert_thread(self, tid: int, **fields: Any) -> dict[str, Any]:
         """写入/更新一个帖子的状态。
 
@@ -516,8 +565,21 @@ class Store:
                 是按流水 ``ts`` 分桶的，如果这里不传、一律用「此刻」，那么在补齐
                 积压注时会把好几天前的输赢全堆到今天，出现「今日 14 笔却亏 2.9 万」
                 这种自相矛盾的显示。传开奖时间才能让数字对得上账。
+
+        幂等保护：若该 tid 已是 ``ST_SETTLED``，说明这笔注已经结算过，直接
+        打印日志并返回，**绝不**再次累加盈亏。否则离线结算 / 网络结算 / 轮末
+        结算若对同一 TID 各跑一次，同一笔输赢会被重复记进 totals、流水与 day，
+        造成账面翻倍。
         """
         with self._lock:
+            # 结算幂等：已结算过的 TID 直接跳过，防止重复累加盈亏。
+            existing = self._state["threads"].get(str(tid)) or {}
+            if existing.get("status") == ST_SETTLED:
+                print(
+                    f"[sbzbjz.store] tid={tid} 已结算（{existing.get('settle')} "
+                    f"{existing.get('settle_amount')}），跳过重复结算"
+                )
+                return
             stamp = str(when or _now_iso())
             day = self._state["day"]
             totals = self._state["totals"]
