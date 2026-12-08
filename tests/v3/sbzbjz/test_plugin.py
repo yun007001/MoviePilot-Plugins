@@ -1138,8 +1138,8 @@ class TestPlugin(unittest.TestCase):
         self.assertFalse(second["bootstrapping"])
         self.assertEqual(second["scanned"], 0)
         self.assertEqual(len(self.store.history()), 1)
-        # 只翻了 2 页列表，没有再请求详情页（账户刷新那一次不算采集请求）
-        self.assertEqual(len(self.client.list_pages), 2)
+        # 增量阶段只翻 max_pages 页列表（默认 4），没有再请求详情页（账户刷新那一次不算采集请求）
+        self.assertEqual(len(self.client.list_pages), 4)
         self.assertEqual(self.client.thread_tids, [])
 
     def test_status_api_shape(self) -> None:
@@ -2321,6 +2321,45 @@ class TestV0242ThreadUnavailable(unittest.TestCase):
             "",
             "成功下注后应清掉旧的 last_error，面板不再挂着已恢复的错误",
         )
+
+
+class TestV0243MaxPagesCap(unittest.TestCase):
+    """0.2.43：列表页翻页默认与硬上限都收到 4（提速轮次、降低开奖滞后）。
+
+    真机实测每页约 40 秒（受站点限速），翻 10 页光列表就 7 分钟、一轮 11 分钟，
+    导致开奖数据滞后一小时。本用例锁定：默认=4、写入旧配置 10 自动夹到 4、
+    表单默认值同步为 4。
+    """
+
+    def setUp(self) -> None:
+        self.plugin = sbzbjz.Sbzbjz()
+
+    def tearDown(self) -> None:
+        self.plugin.stop_service()
+
+    def test_default_max_pages_is_4(self) -> None:
+        """未配置时默认翻页为 4。"""
+        self.assertEqual(self.plugin._max_pages, 4)
+
+    def test_apply_config_clamps_10_to_4(self) -> None:
+        """旧配置里填 10 会被硬上限夹到 4，无需用户手动改。"""
+        self.plugin._apply_config({"max_pages": 10})
+        self.assertEqual(self.plugin._max_pages, 4)
+
+    def test_apply_config_keeps_smaller_value(self) -> None:
+        """小于 4 的合法值（如 3）原样保留。"""
+        self.plugin._apply_config({"max_pages": 3})
+        self.assertEqual(self.plugin._max_pages, 3)
+
+    def test_apply_config_empty_uses_default_4(self) -> None:
+        """完全不给 max_pages 时落到默认 4。"""
+        self.plugin._apply_config({})
+        self.assertEqual(self.plugin._max_pages, 4)
+
+    def test_form_default_matches_4(self) -> None:
+        """表单里 max_pages 的默认值也必须是 4，避免 UI 与实现不一致。"""
+        _form, default = self.plugin.get_form()
+        self.assertEqual(default.get("max_pages"), 4)
 
 
 if __name__ == "__main__":

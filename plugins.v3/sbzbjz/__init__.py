@@ -58,7 +58,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.42"
+__version__ = "0.2.43"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -524,7 +524,7 @@ class Sbzbjz(_PluginBase):
         self._thread_pattern = parsers.DEFAULT_THREAD_PATTERN
         self._dice_pattern = parsers.DEFAULT_DICE_PATTERN
         self._settle_pattern = parsers.DEFAULT_SETTLE_PATTERN
-        self._max_pages = 2
+        self._max_pages = 4
         self._bootstrap_size = DEFAULT_BOOTSTRAP_SIZE
         self._max_threads_per_round = DEFAULT_MAX_THREADS_PER_ROUND
         self._max_requests_per_day = DEFAULT_MAX_REQUESTS_PER_DAY
@@ -720,8 +720,10 @@ class Sbzbjz(_PluginBase):
                 else:
                     self._settle_pattern = parsers.DEFAULT_SETTLE_PATTERN
 
-        self._max_pages = _as_int(cfg.get("max_pages"), 2, minimum=1)
-        self._max_pages = min(self._max_pages, 10)
+        # 列表页最多翻页：硬上限 4。真机实测每页约 40 秒（限速），翻 10 页光列表就
+        # 要 7 分钟，一轮 11 分钟，开奖数据滞后一小时。只翻最新 4 页足够发现新增开奖。
+        self._max_pages = _as_int(cfg.get("max_pages"), 4, minimum=1)
+        self._max_pages = min(self._max_pages, 4)
         # 样本量限制在 200-300，防止用户填 3000 把当日配额一次烧光
         self._bootstrap_size = _as_int(
             cfg.get("bootstrap_size"), DEFAULT_BOOTSTRAP_SIZE, minimum=MIN_BOOTSTRAP_SIZE

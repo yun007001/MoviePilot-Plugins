@@ -256,7 +256,7 @@ def build_form(
             "title": G_FETCH + "列表页最多翻页",
             "type": "number",
             "default": values["max_pages"],
-            "tooltip": "上限 10，越大越容易被风控",
+            "tooltip": "上限 4（每页约 40 秒，翻 4 页已够发现新增开奖，翻多了只拖慢轮次）",
         },
         {
             "id": "max_threads_per_round",
