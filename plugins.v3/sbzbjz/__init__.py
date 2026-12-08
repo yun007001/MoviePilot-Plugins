@@ -44,6 +44,7 @@ from .client import (
     compose_form_hint,
     find_formhash,
     formhash_hint,
+    is_thread_unavailable,
     mask,
     page_probe_hint,
     reply_result,
@@ -57,7 +58,7 @@ from .store import (
     Store,
 )
 
-__version__ = "0.2.41"
+__version__ = "0.2.42"
 
 # --------------------------------------------------------------------------
 # 宿主 API 防御性导入
@@ -1673,6 +1674,14 @@ class Sbzbjz(_PluginBase):
                 self._log("warning", f"现抓板块 {forumid} 列表页失败，改看下一个板块：{exc}")
                 continue
             tid = parsers.parse_open_target(raw)
+            if tid and self._store is not None and self._store.is_bet_blocked(int(tid)):
+                # 该帖此前回帖命中「锁定/无权」已被标记不可回，直接跳过看下一个板块，
+                # 免得每轮都往同一个锁死帖里白发一次请求。
+                self._log(
+                    "info",
+                    f"板块 {forumid} 现抓可下注帖 {tid} 已被标记为不可回帖，跳过",
+                )
+                continue
             if tid:
                 self._log("info", f"现抓板块 {forumid} 列表确认可下注帖：{tid}")
                 return int(tid), int(forumid)
@@ -1727,6 +1736,103 @@ class Sbzbjz(_PluginBase):
                 self._log("info", f"兜底找到可下注帖 {tid}（尚未开奖）")
                 return tid, fid
         return 0, 0
+
+    def _reply_bet_with_fallback(
+        self,
+        bet_text: str,
+        target: int,
+        target_fid: int,
+        candidates: List[int],
+        fid_by_tid: Dict[int, int],
+        store,
+        client,
+    ) -> Tuple[bool, int, int, str, bool]:
+        """按候选顺序回帖；遇「锁定/无权」就把该帖标记并换下一个，遇其它拒绝即停。
+
+        设计要点：
+        * **换帖而不误伤**：只有「帖子本身不可回（锁定/无权）」才顺延到下一个
+          候选；网络错误/未知拒绝一律停手，绝不乱往别的帖子里回。
+        * **现抓兜底**：候选全被锁时，重新现抓一次板块列表，取一个全新的开放帖
+          再试一次——这正是「开奖即锁帖」最常见的场景（本轮列表已过期）。
+        * **不误记失败**：全部尝试都是「帖子不可用」时，返回
+          ``only_unavailable=True``，上层据此**不**计入连续失败/停盘（这不是故障）。
+
+        Returns:
+            ``(sent, final_tid, final_fid, last_verdict, only_unavailable)``
+        """
+        tried: List[int] = []
+        last_verdict = ""
+
+        def _attempt(tid_try: int, cand_fid: int) -> Tuple[bool, str]:
+            formhash = (
+                self._formhash_cache.get(tid_try) or self._formhash_cache.get(0) or ""
+            )
+            resp = client.reply_bet(tid_try, bet_text, formhash, forumid=cand_fid)
+            ok, verdict = reply_result(resp, bet_text)
+            if ok:
+                return True, verdict
+            # 令牌类拒绝才值得去找一次令牌重试
+            if ("来路不明" in verdict or "formhash" in verdict) and not formhash:
+                fh = self._ensure_formhash(tid_try, client, forumid=cand_fid)
+                if fh:
+                    resp = client.reply_bet(tid_try, bet_text, fh, forumid=cand_fid)
+                    ok, verdict = reply_result(resp, bet_text)
+                    if ok:
+                        return True, verdict
+            return False, verdict
+
+        # 第一轮：本轮发现的可下注候选（跳过已下过注 / 已标记不可回的）
+        for tid_try in candidates:
+            tid_try = int(tid_try)
+            if tid_try in tried:
+                continue
+            if store.is_bet_blocked(tid_try) or store.is_settled_or_submitted(tid_try):
+                continue
+            tried.append(tid_try)
+            cand_fid = fid_by_tid.get(tid_try, int(target_fid) or 0)
+            ok, verdict = _attempt(tid_try, cand_fid)
+            if ok:
+                return True, tid_try, cand_fid, verdict, False
+            last_verdict = verdict
+            if is_thread_unavailable(verdict):
+                store.mark_bet_blocked(tid_try, verdict, forumid=cand_fid)
+                self._log(
+                    "warning",
+                    f"帖子 {tid_try} 不可回帖（锁定/无权），已标记并换下一个候选",
+                )
+                continue
+            # 非「帖子不可用」：这一轮不再换帖，避免乱发
+            self._log("warning", f"帖子 {tid_try} 回帖未被接受：{verdict}")
+            return False, tid_try, cand_fid, verdict, False
+
+        # 第二轮：候选都用完（或全被锁）→ 现抓列表取一个全新的开放帖再试一次
+        if not last_verdict or is_thread_unavailable(last_verdict):
+            fresh_tid, fresh_fid = self._pick_open_target(client)
+            if (
+                fresh_tid
+                and int(fresh_tid) not in tried
+                and not store.is_bet_blocked(int(fresh_tid))
+                and not store.is_settled_or_submitted(int(fresh_tid))
+            ):
+                tried.append(int(fresh_tid))
+                ok, verdict = _attempt(int(fresh_tid), int(fresh_fid))
+                if ok:
+                    return True, int(fresh_tid), int(fresh_fid), verdict, False
+                last_verdict = verdict
+                if is_thread_unavailable(verdict):
+                    store.mark_bet_blocked(
+                        int(fresh_tid), verdict, forumid=int(fresh_fid)
+                    )
+                    self._log(
+                        "warning",
+                        f"现抓目标 {fresh_tid} 也不可回帖（锁定/无权），本轮放弃下注",
+                    )
+                else:
+                    return False, int(fresh_tid), int(fresh_fid), verdict, False
+
+        # 没尝试过任何帖（候选全被标记/已下注）也视为「无开放帖」，不算故障
+        only_unavailable = (not last_verdict) or is_thread_unavailable(last_verdict)
+        return False, int(target), int(target_fid), last_verdict, only_unavailable
 
     def _finish(self, out: Dict[str, Any], ok: bool, message: str) -> Dict[str, Any]:
         out["ok"] = bool(ok)
@@ -2599,69 +2705,43 @@ class Sbzbjz(_PluginBase):
                             for extra in dice_tids:
                                 if extra != int(target) and len(candidates) < 3:
                                     candidates.append(extra)
-                            sent = False
-                            last_verdict = ""
-                            for idx, tid_try in enumerate(candidates):
-                                if idx and store.is_settled_or_submitted(tid_try):
-                                    continue
-                                # 默认退回当前目标帖真实所属的板块（而非写死第 0 个板块），
-                                # fid_by_tid 里查不到时也能把请求发往正确板块。
-                                cand_fid = fid_by_tid.get(int(tid_try), int(target_fid) or 0)
-                                formhash = (
-                                    self._formhash_cache.get(tid_try)
-                                    or self._formhash_cache.get(0)
-                                    or ""
-                                )
-                                resp = client.reply_bet(
-                                    tid_try,
-                                    bet_text,
-                                    formhash,
-                                    forumid=cand_fid,
-                                )
-                                sent, verdict = reply_result(resp, bet_text)
-                                if sent:
-                                    target = tid_try
-                                    target_fid = cand_fid
-                                    break
-                                last_verdict = verdict
-                                status = getattr(resp, "status", 0)
-                                final = mask(getattr(resp, "url", "") or "", limit=160)
-                                # 令牌类拒绝才值得去找令牌；本站在整站都不渲染
-                                # formhash，所以正常情况下这里一次都不会触发。
-                                if ("来路不明" in verdict or "formhash" in verdict) and not formhash:
-                                    formhash = self._ensure_formhash(
-                                        tid_try, client, forumid=cand_fid
-                                    )
-                                    if formhash:
-                                        resp = client.reply_bet(
-                                            tid_try, bet_text, formhash,
-                                            forumid=cand_fid,
-                                        )
-                                        sent, verdict = reply_result(resp, bet_text)
-                                        if sent:
-                                            target = tid_try
-                                            target_fid = cand_fid
-                                            break
-                                        last_verdict = verdict
-                                if "锁定" in verdict and idx + 1 < len(candidates):
-                                    # 被锁 = 这一帖已经开奖，换列表里下一个骰子帖再来
+                            # 回帖：按候选顺序尝试；遇「锁定/无权」自动标记该帖并换下一个。
+                            # 这一层把「换帖」与「不误记失败」都收进 _reply_bet_with_fallback，
+                            # 主流程只管结果：成功就记账、失败是「无开放帖」就不算故障。
+                            (
+                                sent,
+                                target,
+                                target_fid,
+                                last_verdict,
+                                only_unavailable,
+                            ) = self._reply_bet_with_fallback(
+                                bet_text,
+                                int(target),
+                                int(target_fid),
+                                candidates,
+                                fid_by_tid,
+                                store,
+                                client,
+                            )
+                            if not sent:
+                                if only_unavailable:
+                                    # 所有候选帖都「锁定/无权」= 本轮已无开放帖可下注。
+                                    # 这不是故障，绝不记为失败（否则会被拉去停盘）。
                                     self._log(
                                         "info",
-                                        f"帖子 {tid_try} 已开奖锁定，顺延到 {candidates[idx + 1]} 重试",
+                                        f"本轮无开放帖可回（候选均锁定/无权），本轮不参与：{last_verdict}",
                                     )
-                                    continue
-                                self._log(
-                                    "warning",
-                                    f"帖子 {tid_try} 回帖未被接受（HTTP {status} → {final}）：{verdict}",
-                                )
-                                break
-                            if not sent:
-                                # **绝不**把被拒的回帖记成已下注：记了就会让
-                                # 面板盈亏和站点真实流水对不上。
-                                store.record_error(f"回帖被拒 tid={target}：{last_verdict}")
+                                else:
+                                    # **绝不**把被拒的回帖记成已下注：记了就会让
+                                    # 面板盈亏和站点真实流水对不上。
+                                    store.record_error(
+                                        f"回帖被拒 tid={target}：{last_verdict}"
+                                    )
                             else:
                                 # 回帖成功之后才记账，失败绝不记成已下注。
                                 # 记上 forumid，供后续结算按帖子真实所属板块抓详情。
+                                # 顺手清掉此前「回帖被拒·主题已被锁定」这类已恢复的旧错误。
+                                store.clear_error()
                                 store.record_bet(
                                     target,
                                     str(result.get("play") or ""),
@@ -2678,11 +2758,16 @@ class Sbzbjz(_PluginBase):
                                 )
                                 self._log(
                                     "info",
-                                    f"已回帖下注：帖子 {target}（板块 {target_fid}），{bet_text}，"
-                                    f"formhash {'有' if formhash else '空'}（{verdict}）",
+                                    f"已回帖下注：帖子 {target}（板块 {target_fid}），{bet_text}",
                                 )
                                 if self._mark_notice_read:
-                                    self._mark_read_best_effort(formhash, store=store, client=client)
+                                    self._mark_read_best_effort(
+                                        self._formhash_cache.get(int(target))
+                                        or self._formhash_cache.get(0)
+                                        or "",
+                                        store=store,
+                                        client=client,
+                                    )
 
             fail_after = int(store.summary().get("consecutive_failures") or 0)
             if fail_after > fail_before and fail_after >= max(1, int(self._failure_limit)):

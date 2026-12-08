@@ -244,6 +244,48 @@ class Store:
         """是否已处理过（已下注或已结算）。用于列表页快速过滤。"""
         return self.thread_status(tid) in (ST_SUBMITTED, ST_SETTLED)
 
+    def mark_bet_blocked(
+        self, tid: int, reason: str = "", forumid: int | None = None
+    ) -> dict[str, Any]:
+        """把某帖标记为「不可再作为下注目标」（开奖即锁帖 / 无权回复等）。
+
+        与 ``ST_FAILED`` 的区别：``ST_FAILED`` 表示**解析失败**，会被 24h 自愈
+        重新解析；而帖子被锁定/无权是**确定不可回帖**的，标记后应长期跳过。
+        这里只打 ``bet_blocked`` 标记、**不动 status**，因此完全不影响开奖采集
+        与结算（历史帖照常抓、照常结算），只在选下注目标时被过滤掉。
+
+        标记是**幂等**的：重复标记只刷新时间与原因。
+        """
+        with self._lock:
+            key = str(tid)
+            item = self._state["threads"].get(key) or {
+                "tid": int(tid),
+                "created_at": _now_iso(),
+            }
+            item["bet_blocked"] = True
+            item["bet_block_reason"] = str(reason or "")[:200]
+            item["bet_blocked_at"] = _now_iso()
+            if forumid:
+                item["forumid"] = int(forumid)
+            item["updated_at"] = _now_iso()
+            self._state["threads"][key] = item
+            return dict(item)
+
+    def is_bet_blocked(self, tid: int) -> bool:
+        """该帖是否已被标记为不可回帖（锁定/无权）。"""
+        with self._lock:
+            item = self._state["threads"].get(str(tid)) or {}
+            return bool(item.get("bet_blocked"))
+
+    def clear_error(self) -> None:
+        """清掉已恢复的过期错误提示（**不**触碰 ``consecutive_failures`` 计数）。
+
+        用途：一次新的成功下注 / 一轮无新增失败，说明此前那条 ``last_error``
+        （如「回帖被拒·主题已被锁定」）已经恢复，不应继续挂在面板上误导用户。
+        """
+        with self._lock:
+            self._state["last_error"] = ""
+
     def reset_stale_failed(
         self, hours: int = 24, now: datetime | None = None
     ) -> list[int]:

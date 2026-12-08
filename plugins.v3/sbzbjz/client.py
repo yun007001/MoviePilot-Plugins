@@ -864,6 +864,29 @@ def reply_result(resp: Any, message: str = "") -> tuple[bool, str]:
     return False, f"未确认：{reply_digest(text, message=body)}"
 
 
+#: 回帖被拒里「**这一帖本身不可回**」的措辞——开奖即锁帖、或被版主/权限关闭。
+#: 这类失败与网络/解析无关：**换一个开放帖就能继续**，也不该计入连续失败与停盘。
+#: 只收足够专一的词，避免把「没有权限查看附件」之类无关提示也算进来。
+THREAD_UNAVAILABLE_MARKERS: tuple[str, ...] = (
+    "主题已被锁定",
+    "帖子已被锁定",
+    "已被锁定",
+    "禁止回复",
+    "无法回复",
+    "不能回复",
+    "没有权限",
+    "权限不足",
+    "无权回复",
+    "登录后才能",
+)
+
+
+def is_thread_unavailable(verdict: str) -> bool:
+    """判断一次回帖失败是否属于「帖子本身不可回（锁定/无权）」而非网络/解析故障。"""
+    text = str(verdict or "")
+    return any(marker in text for marker in THREAD_UNAVAILABLE_MARKERS)
+
+
 # -- 页面探针 ---------------------------------------------------------------
 
 
@@ -948,6 +971,7 @@ __all__ = [
     "FORMHASH_PATTERNS",
     "find_formhash",
     "formhash_hint",
+    "is_thread_unavailable",
     "NetworkError",
     "page_probe_hint",
     "QuotaExceeded",
@@ -958,6 +982,7 @@ __all__ = [
     "response_text",
     "SkyClient",
     "strip_textareas",
+    "THREAD_UNAVAILABLE_MARKERS",
     "Throttle",
     "find_formhash",
     "mask",

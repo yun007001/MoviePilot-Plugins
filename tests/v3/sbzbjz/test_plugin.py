@@ -2215,5 +2215,113 @@ class TestMultiForumSupport(unittest.TestCase):
         self.assertIn((72, 0), self.client.list_calls, "列表页应遍历到板块 72")
 
 
+class TestV0242ThreadUnavailable(unittest.TestCase):
+    """v0.2.42：回帖命中「锁定/无权」自动换帖、不误记失败、成功清旧错误。"""
+
+    def setUp(self) -> None:
+        self.plugin = sbzbjz.Sbzbjz()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = store.Store(self._tmp.name)
+        self.store.load()
+        self.client = _FakeClient()
+        self.plugin._enabled = True
+        self.plugin._store = self.store
+        self.plugin._client = self.client
+        self.plugin._notify = False
+
+    def tearDown(self) -> None:
+        self.plugin.stop_service()
+        self._tmp.cleanup()
+
+    def test_is_thread_unavailable_markers(self) -> None:
+        """锁定/无权 → 可换帖；网络/解析错误 → 不可换帖（否则会乱往别的帖子里回）。"""
+        self.assertTrue(
+            sb_client.is_thread_unavailable("站点拒绝（命中「主题已被锁定」）：…")
+        )
+        self.assertTrue(sb_client.is_thread_unavailable("该主题已被锁定，无法回复"))
+        self.assertTrue(sb_client.is_thread_unavailable("无权回复"))
+        self.assertFalse(
+            sb_client.is_thread_unavailable("重试 5 次仍失败：请求超时"),
+            "网络故障不属于「帖子不可用」，不能拿来换帖",
+        )
+        self.assertFalse(
+            sb_client.is_thread_unavailable("未确认：正文只出现在编辑框里"),
+            "未确认不属于「帖子不可用」",
+        )
+
+    def test_store_mark_bet_blocked_and_clear_error(self) -> None:
+        """标记幂等；clear_error 只清提示、不碰连续失败计数。"""
+        self.assertFalse(self.store.is_bet_blocked(999))
+        self.store.mark_bet_blocked(999, "主题已被锁定", forumid=71)
+        self.assertTrue(self.store.is_bet_blocked(999))
+        # 幂等：重复标记不出错
+        self.store.mark_bet_blocked(999, "主题已被锁定", forumid=71)
+        self.assertTrue(self.store.is_bet_blocked(999))
+
+        self.store.record_error("回帖被拒 tid=1：主题已被锁定")
+        self.assertIn("主题已被锁定", self.store.summary().get("last_error", ""))
+        before = self.store.summary()["consecutive_failures"]
+        self.store.clear_error()
+        self.assertEqual(self.store.summary().get("last_error"), "")
+        self.assertEqual(
+            self.store.summary()["consecutive_failures"],
+            before,
+            "clear_error 只清提示，不应改动连续失败计数",
+        )
+
+    def test_all_candidates_locked_yields_only_unavailable_not_failure(self) -> None:
+        """候选帖全部锁定 → only_unavailable=True；不记失败、并标记该帖不可回。"""
+        self.client.reply_response_by_tid[888] = (
+            '<td class="text"><b>对不起</b><br />该主题已被锁定，无法回复。</td>'
+        )
+        self.client.pending_tid = 888
+        fail_before = self.store.summary()["consecutive_failures"]
+
+        sent, _tid, _fid, verdict, only_unavailable = (
+            self.plugin._reply_bet_with_fallback(
+                "豹子 500", 888, 71, [888], {888: 71}, self.store, self.client
+            )
+        )
+
+        self.assertFalse(sent, f"全锁帖不应下注成功，verdict={verdict}")
+        self.assertTrue(
+            only_unavailable, f"全部锁帖应判 only_unavailable=True，verdict={verdict}"
+        )
+        self.assertTrue(self.store.is_bet_blocked(888), "被锁帖应被标记不可回")
+        self.assertEqual(
+            self.store.summary()["consecutive_failures"],
+            fail_before,
+            "帖子锁定属于「无开放帖」而非故障，不得计入连续失败",
+        )
+
+    def test_pick_open_target_skips_blocked(self) -> None:
+        """唯一开放帖已被标记不可回时，_pick_open_target 应返回 (0, 0)。"""
+        self.client.pending_tid = 888
+        self.store.mark_bet_blocked(888, "主题已被锁定", forumid=71)
+        tid, fid = self.plugin._pick_open_target(self.client)
+        self.assertEqual((tid, fid), (0, 0), "唯一开放帖已标记不可回，应返回 0,0")
+
+    def test_successful_bet_clears_stale_error(self) -> None:
+        """一次新的成功下注应清掉「回帖被拒·主题已被锁定」这类已恢复旧错误。"""
+        self.store.record_error("回帖被拒 tid=86752：主题已被锁定")
+
+        self.plugin._cookie = "cdb_sid=test123"
+        self.plugin._miss_threshold = {dice.SHUNZI: 0, dice.BAOZI: 0}
+        self.plugin._min_sample = 1
+        self.plugin._min_bet = 500
+        self.plugin._max_bet = 500
+        self.client.pending_tid = 888
+
+        out = self.plugin._run_round("test")
+
+        self.assertTrue(out["ok"], out["message"])
+        self.assertEqual(len(out["bets"]), 1)
+        self.assertEqual(
+            self.store.summary().get("last_error"),
+            "",
+            "成功下注后应清掉旧的 last_error，面板不再挂着已恢复的错误",
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
