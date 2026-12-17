@@ -1,14 +1,16 @@
 {
   "HdskyDiceSmart": {
-    "name": "空论坛掷骰子(智能双注)",
+    "name": "逮顺捉豹ZZ",
     "description": "200把底层数据分析 + 100把豹子概率区间风控 + 整点半点±5分过滤 + 顺子/豹子随机区间各下1注",
-    "labels": "HDSky,论坛,下注,智能,双注",
-    "version": "1.0.0",
+    "labels": "HDSky,论坛,下注,顺子,豹子,双注",
+    "version": "1.0.2",
     "icon": "random.png",
     "author": "yun007001",
-    "level": 2,
+    "level": 1,
     "system_version": ">=2.12.0",
     "history": {
+      "v1.0.2": "插件正式更名为「逮顺捉豹ZZ」，同步更新仓库根目录插件列表 README",
+      "v1.0.1": "调整插件认证等级为 level 1（auth_level = 1），兼容所有 MoviePilot 插件市场直接搜索与安装",
       "v1.0.0": "首个版本：借鉴 kuanghom/moviepilot-plugins 空论坛掷骰子(拟人)，适配 MoviePilot V3/V2；新增顺子(500~1500)/豹子(400~900)自定义随机区间、整点/半点±5分钟帖子过滤、200把开奖数据增量采集与统计分析、前100把豹子自然概率(94%+)与深水区风控、触发时顺子+豹子各下1注"
     }
   }

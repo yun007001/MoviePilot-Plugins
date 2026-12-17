@@ -1,4 +1,4 @@
-# MoviePilot-Plugins — 空论坛掷骰子(智能双注)
+# MoviePilot-Plugins — 逮顺捉豹ZZ
 
 基于 [kuanghom/moviepilot-plugins](https://github.com/kuanghom/moviepilot-plugins) 的 `HdskyDiceBetNatural` 借鉴与定制改造的 MoviePilot V2 插件，使用独立插件 ID `HdskyDiceSmart`（不会与原仓库冲突），可直接上传到你自己的 GitHub 仓库并在 MoviePilot 插件市场加载。
 
@@ -37,5 +37,5 @@ git push -u origin main
 
 1. 打开 **设置 → 插件 → 插件市场设置**
 2. 添加你的仓库地址：`https://github.com/你的用户名/你的仓库名` 并保存
-3. 在 **插件市场** 搜索 **空论坛掷骰子(智能双注)** 并安装
+3. 在 **插件市场** 搜索 **逮顺捉豹ZZ** 并安装
 4. 在插件配置中选中站点管理里的「天空（HDSky）」，按需微调区间/门槛/风控参数后启用

@@ -41,16 +41,16 @@ except Exception:
 class HdskyDiceSmart(_PluginBase):
     """HDSky 空论坛掷骰子智能双注版：200把历史数据分析 + 整点半点±5分过滤 + 顺子/豹子自定义随机区间双注。"""
 
-    plugin_name = "空论坛掷骰子(智能双注)"
+    plugin_name = "逮顺捉豹ZZ"
     plugin_desc = "200把底层数据分析 + 100把豹子概率区间风控 + 整点半点±5分过滤 + 顺子/豹子随机区间各下1注"
     # 相对文件名：与官方插件一致，走前端本地 ./plugin_icon/
     plugin_icon = "random.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.2"
     plugin_author = "yun007001"
     author_url = "https://github.com/yun007001"
     plugin_config_prefix = "hdskydicesmart_"
     plugin_order = 26
-    auth_level = 2
+    auth_level = 1
 
     LOG_TAG = "[HdskyDiceSmart] "
     BASE_URL = "https://hdsky.me"
@@ -270,7 +270,7 @@ class HdskyDiceSmart(_PluginBase):
                 trigger="date",
                 run_date=datetime.now(tz=pytz.timezone(settings.TZ)) + timedelta(seconds=3),
                 kwargs={"skip_jitter": True},
-                name="空论坛掷骰子(智能双注)立即执行",
+                name="逮顺捉豹ZZ立即执行",
             )
             if self._scheduler.get_jobs():
                 self._scheduler.start()
@@ -292,7 +292,7 @@ class HdskyDiceSmart(_PluginBase):
         return [
             {
                 "id": "HdskyDiceSmart.Run",
-                "name": "空论坛掷骰子(智能双注)",
+                "name": "逮顺捉豹ZZ",
                 "trigger": CronTrigger.from_crontab(self._cron),
                 "func": self.run_once,
                 "kwargs": {},
