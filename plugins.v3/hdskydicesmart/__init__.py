@@ -45,7 +45,7 @@ class HdskyDiceSmart(_PluginBase):
     plugin_desc = "200把底层数据分析 + 100把豹子概率区间风控 + 整点半点±5分过滤 + 顺子/豹子随机区间各下1注"
     # 相对文件名：与官方插件一致，走前端本地 ./plugin_icon/
     plugin_icon = "random.png"
-    plugin_version = "1.0.2"
+    plugin_version = "1.0.3"
     plugin_author = "yun007001"
     author_url = "https://github.com/yun007001"
     plugin_config_prefix = "hdskydicesmart_"
@@ -125,20 +125,20 @@ class HdskyDiceSmart(_PluginBase):
     _martingale_start_side = "大"
     _cleanup_rating_pm = True
     _history_days = 90
-    # 拟人行为
-    _humanize = True
-    _scan_jitter_sec = 60
-    _bet_before_draw_min = 2
-    _bet_before_draw_max = 30
-    _pre_bet_delay_min = 6
-    _pre_bet_delay_max = 30
-    _reply_jitter_ratio = 0.35
+    # 已彻底移除拟人干扰逻辑（保留字段仅兼容旧配置）
+    _humanize = False
+    _scan_jitter_sec = 0
+    _bet_before_draw_min = 0
+    _bet_before_draw_max = 999
+    _pre_bet_delay_min = 0
+    _pre_bet_delay_max = 0
+    _reply_jitter_ratio = 0.0
     _skip_bet_prob = 0.0
-    _amount_jitter_pct = 0.05
+    _amount_jitter_pct = 0.0
     _smart_epsilon = 0.0
     _idle_hours = ""
-    _pm_cleanup_every_n = 5
-    _fake_browse_max = 1
+    _pm_cleanup_every_n = 1
+    _fake_browse_max = 0
     _one_topic_per_run = True
     _username = ""
     _scheduler: Optional[BackgroundScheduler] = None
@@ -212,35 +212,21 @@ class HdskyDiceSmart(_PluginBase):
         self._martingale_start_side = side if side in ("大", "小") else "大"
         self._cleanup_rating_pm = bool(config.get("cleanup_rating_pm", True))
         self._history_days = max(7, int(config.get("history_days") or 90))
-        self._humanize = bool(config.get("humanize", True))
-        self._scan_jitter_sec = self._parse_nonneg_int(config.get("scan_jitter_sec"), 60)
-        self._bet_before_draw_min = self._parse_nonneg_int(config.get("bet_before_draw_min"), 2)
-        self._bet_before_draw_max = max(
-            self._bet_before_draw_min,
-            self._parse_nonneg_int(config.get("bet_before_draw_max"), 30),
-        )
-        self._pre_bet_delay_min = self._parse_nonneg_int(config.get("pre_bet_delay_min"), 6)
-        self._pre_bet_delay_max = max(
-            self._pre_bet_delay_min,
-            self._parse_nonneg_int(config.get("pre_bet_delay_max"), 30),
-        )
-        self._reply_jitter_ratio = self._parse_clamped_float(
-            config.get("reply_jitter_ratio"), 0.35, 0.0, 0.9
-        )
-        self._skip_bet_prob = self._parse_clamped_float(
-            config.get("skip_bet_prob"), 0.0, 0.0, 0.8
-        )
-        self._amount_jitter_pct = self._parse_clamped_float(
-            config.get("amount_jitter_pct"), 0.05, 0.0, 0.3
-        )
-        self._smart_epsilon = self._parse_clamped_float(
-            config.get("smart_epsilon"), 0.0, 0.0, 0.5
-        )
-        raw_idle = config.get("idle_hours")
-        self._idle_hours = ("" if raw_idle is None else str(raw_idle)).strip()
-        self._pm_cleanup_every_n = max(1, self._parse_nonneg_int(config.get("pm_cleanup_every_n"), 5))
-        self._fake_browse_max = self._parse_nonneg_int(config.get("fake_browse_max"), 1)
-        self._one_topic_per_run = bool(config.get("one_topic_per_run", True))
+        # 彻底关闭拟人延迟/时间窗/假浏览/跳过/抖动（忽略旧配置中的 humanize=True）
+        self._humanize = False
+        self._scan_jitter_sec = 0
+        self._bet_before_draw_min = 0
+        self._bet_before_draw_max = 999
+        self._pre_bet_delay_min = 0
+        self._pre_bet_delay_max = 0
+        self._reply_jitter_ratio = 0.0
+        self._skip_bet_prob = 0.0
+        self._amount_jitter_pct = 0.0
+        self._smart_epsilon = 0.0
+        self._idle_hours = ""
+        self._pm_cleanup_every_n = 1
+        self._fake_browse_max = 0
+        self._one_topic_per_run = True
         self._username = (self.get_data("username") or "").strip()
 
         # 未配置时，若站点管理里只有一个天空站，则自动选中
@@ -822,7 +808,7 @@ class HdskyDiceSmart(_PluginBase):
                                         "model": "cron",
                                         "label": "执行周期",
                                         "placeholder": "*/5 * * * *",
-                                        "hint": "建议 */5；拟人版启动时还会再随机抖动数十秒",
+                                        "hint": "建议 */2 或 */3；无启动抖动，到点直接扫描整点/半点帖",
                                         "persistent-hint": True,
                                     },
                                 }
@@ -951,257 +937,6 @@ class HdskyDiceSmart(_PluginBase):
                         },
                     ],
                 },
-                {
-                    "component": "VRow",
-                    "content": [
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12},
-                            "content": [
-                                {
-                                    "component": "VAlert",
-                                    "props": {
-                                        "type": "info",
-                                        "variant": "tonal",
-                                        "text": "拟人行为：抖动启动、开奖前时间窗、进帖停顿、假浏览、偶尔跳过、金额微抖、短讯低频归档。可整体关闭。",
-                                    },
-                                }
-                            ],
-                        }
-                    ],
-                },
-                {
-                    "component": "VRow",
-                    "content": [
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12, "md": 3},
-                            "content": [
-                                {
-                                    "component": "VSwitch",
-                                    "props": {
-                                        "model": "humanize",
-                                        "label": "启用拟人行为",
-                                        "color": "primary",
-                                    },
-                                }
-                            ],
-                        },
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12, "md": 3},
-                            "content": [
-                                {
-                                    "component": "VSwitch",
-                                    "props": {
-                                        "model": "one_topic_per_run",
-                                        "label": "每轮最多下一帖",
-                                        "color": "primary",
-                                    },
-                                }
-                            ],
-                        },
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12, "md": 3},
-                            "content": [
-                                {
-                                    "component": "VTextField",
-                                    "props": {
-                                        "model": "scan_jitter_sec",
-                                        "label": "启动抖动上限(秒)",
-                                        "type": "number",
-                                        "hint": "每次定时任务启动前随机 0~N 秒",
-                                        "persistent-hint": True,
-                                    },
-                                }
-                            ],
-                        },
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12, "md": 3},
-                            "content": [
-                                {
-                                    "component": "VTextField",
-                                    "props": {
-                                        "model": "idle_hours",
-                                        "label": "不活跃时段",
-                                        "placeholder": "2-7",
-                                        "hint": "如 2-7 表示 02:00~07:00 跳过下注",
-                                        "persistent-hint": True,
-                                    },
-                                }
-                            ],
-                        },
-                    ],
-                },
-                {
-                    "component": "VRow",
-                    "content": [
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12, "md": 3},
-                            "content": [
-                                {
-                                    "component": "VTextField",
-                                    "props": {
-                                        "model": "bet_before_draw_min",
-                                        "label": "最早距开奖(分钟)",
-                                        "type": "number",
-                                    },
-                                }
-                            ],
-                        },
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12, "md": 3},
-                            "content": [
-                                {
-                                    "component": "VTextField",
-                                    "props": {
-                                        "model": "bet_before_draw_max",
-                                        "label": "最晚距开奖(分钟)",
-                                        "type": "number",
-                                    },
-                                }
-                            ],
-                        },
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12, "md": 3},
-                            "content": [
-                                {
-                                    "component": "VTextField",
-                                    "props": {
-                                        "model": "pre_bet_delay_min",
-                                        "label": "进帖后最少等待(秒)",
-                                        "type": "number",
-                                    },
-                                }
-                            ],
-                        },
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12, "md": 3},
-                            "content": [
-                                {
-                                    "component": "VTextField",
-                                    "props": {
-                                        "model": "pre_bet_delay_max",
-                                        "label": "进帖后最多等待(秒)",
-                                        "type": "number",
-                                    },
-                                }
-                            ],
-                        },
-                    ],
-                },
-                {
-                    "component": "VRow",
-                    "content": [
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12, "md": 3},
-                            "content": [
-                                {
-                                    "component": "VTextField",
-                                    "props": {
-                                        "model": "skip_bet_prob",
-                                        "label": "看了不下概率",
-                                        "type": "number",
-                                        "hint": "0~0.8，如 0.15=15%",
-                                        "persistent-hint": True,
-                                    },
-                                }
-                            ],
-                        },
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12, "md": 3},
-                            "content": [
-                                {
-                                    "component": "VTextField",
-                                    "props": {
-                                        "model": "amount_jitter_pct",
-                                        "label": "金额抖动比例",
-                                        "type": "number",
-                                        "hint": "如 0.05=±5%；倍投链金额不抖",
-                                        "persistent-hint": True,
-                                    },
-                                }
-                            ],
-                        },
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12, "md": 3},
-                            "content": [
-                                {
-                                    "component": "VTextField",
-                                    "props": {
-                                        "model": "smart_epsilon",
-                                        "label": "智能故意翻面概率",
-                                        "type": "number",
-                                        "hint": "智能选边后再随机翻面",
-                                        "persistent-hint": True,
-                                    },
-                                }
-                            ],
-                        },
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12, "md": 3},
-                            "content": [
-                                {
-                                    "component": "VTextField",
-                                    "props": {
-                                        "model": "reply_jitter_ratio",
-                                        "label": "多注间隔抖动比例",
-                                        "type": "number",
-                                        "hint": "如 0.4 表示间隔 ±40%",
-                                        "persistent-hint": True,
-                                    },
-                                }
-                            ],
-                        },
-                    ],
-                },
-                {
-                    "component": "VRow",
-                    "content": [
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12, "md": 3},
-                            "content": [
-                                {
-                                    "component": "VTextField",
-                                    "props": {
-                                        "model": "fake_browse_max",
-                                        "label": "假浏览帖数上限",
-                                        "type": "number",
-                                        "hint": "下注前随机点开 0~N 个已结帖",
-                                        "persistent-hint": True,
-                                    },
-                                }
-                            ],
-                        },
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12, "md": 3},
-                            "content": [
-                                {
-                                    "component": "VTextField",
-                                    "props": {
-                                        "model": "pm_cleanup_every_n",
-                                        "label": "短讯归档间隔(轮)",
-                                        "type": "number",
-                                        "hint": "每 N 次运行才清一次评分短讯",
-                                        "persistent-hint": True,
-                                    },
-                                }
-                            ],
-                        },
-                    ],
-                },
             ]
         )
         return [
@@ -1235,27 +970,13 @@ class HdskyDiceSmart(_PluginBase):
             "martingale_start_side": "大",
             "cleanup_rating_pm": True,
             "reply_interval": 30,
-            "cron": "*/5 * * * *",
+            "cron": "*/3 * * * *",
             "max_daily_bets": "",
             "max_daily_tickets": "",
             "stop_profit": "",
             "stop_loss": "",
             "smart_history_rounds": 200,
             "history_days": 90,
-            "humanize": True,
-            "one_topic_per_run": True,
-            "scan_jitter_sec": 60,
-            "idle_hours": "",
-            "bet_before_draw_min": 2,
-            "bet_before_draw_max": 30,
-            "pre_bet_delay_min": 6,
-            "pre_bet_delay_max": 30,
-            "skip_bet_prob": 0.0,
-            "amount_jitter_pct": 0.05,
-            "smart_epsilon": 0.0,
-            "reply_jitter_ratio": 0.35,
-            "fake_browse_max": 1,
-            "pm_cleanup_every_n": 5,
         }
 
     def get_page(self) -> List[dict]:
@@ -2233,7 +1954,6 @@ class HdskyDiceSmart(_PluginBase):
                 f"half_hour={self._only_half_hour_draw}(±{self._draw_slot_window_min}m) "
                 f"rounds={self._smart_history_rounds} dw={self._baozi_deep_water_rounds}/{self._deep_water_action} "
                 f"min_score={self._smart_min_score} "
-                f"window={self._bet_before_draw_min}-{self._bet_before_draw_max}m "
                 f"martingale_side={self._martingale_start_side} "
                 f"cleanup_pm={self._cleanup_rating_pm} "
                 f"site_id={self._site_id} cron={self._cron} 下次周期≈{next_run}"
@@ -2327,41 +2047,31 @@ class HdskyDiceSmart(_PluginBase):
         topics = self._list_forum_topics(pages=2)
         draw_entries = self._refresh_draw_history(topics)
         raw_open_topics = [t for t in topics if t.get("open")]
+        logger.info(
+            f"{self.LOG_TAG}论坛扫描完成: 解析={len(topics)} 帖，开放={len(raw_open_topics)} 帖，"
+            f"已开奖={sum(1 for t in topics if t.get('result'))} 帖，底层历史库={len(draw_entries)}/{self._smart_history_rounds} 局"
+        )
+        for t in topics[:6]:
+            logger.info(
+                f"{self.LOG_TAG}  [帖子] #{t.get('topic_id')} 开奖={t.get('draw_time')} "
+                f"状态={'开放' if t.get('open') else ('已开:' + str(t.get('result')) if t.get('result') else '锁定/过期')}"
+            )
         open_topics = list(raw_open_topics)
         if self._only_half_hour_draw:
             slot_matched = []
             for t in open_topics:
                 ok_slot, slot_reason = self._topic_in_half_hour_slot(t)
                 if ok_slot:
+                    logger.info(f"{self.LOG_TAG}  [整点/半点通过] {slot_reason}")
                     slot_matched.append(t)
                 else:
-                    logger.info(f"{self.LOG_TAG}{slot_reason}")
+                    logger.info(f"{self.LOG_TAG}  [整点/半点过滤] {slot_reason}")
             open_topics = slot_matched
-        if self._humanize:
-            open_topics = [t for t in open_topics if self._topic_in_bet_window(t)]
-        logger.info(
-            f"{self.LOG_TAG}论坛主题: 解析={len(topics)}，开放={len(raw_open_topics)}，"
-            f"符合条件可下注={len(open_topics)}，200把底库={len(draw_entries)}局"
-            + (
-                f"，整点/半点±{self._draw_slot_window_min}分"
-                if self._only_half_hour_draw
-                else ""
-            )
-            + (
-                f"，距开奖={self._bet_before_draw_min}-{self._bet_before_draw_max}分"
-                if self._humanize
-                else ""
-            )
-        )
-        for t in topics[:8]:
-            logger.debug(
-                f"{self.LOG_TAG}  topic#{t.get('topic_id')} open={t.get('open')} "
-                f"locked={t.get('locked')} result={t.get('result')} draw={t.get('draw_time')}"
-            )
         if not open_topics:
             if raw_open_topics and self._only_half_hour_draw:
-                return f"当前有 {len(raw_open_topics)} 个开放帖，但均不在整点/半点±{self._draw_slot_window_min}分或距开奖时间窗内"
-            return "当前没有可下注帖子" + ("（或均不在开奖时间窗）" if self._humanize else "")
+                sample_dt = raw_open_topics[0].get("draw_time") or "未知"
+                return f"当前有 {len(raw_open_topics)} 个开放帖（如 {sample_dt}），均不在整点/半点±{self._draw_slot_window_min}分内"
+            return "当前没有可下注开放帖"
 
         # 魔力不足：仅暂停本轮下注，定时任务继续，下轮再判断
         need_bonus = self._estimate_bet_need()
@@ -2422,7 +2132,9 @@ class HdskyDiceSmart(_PluginBase):
             if not detail:
                 continue
             if detail.get("locked") or detail.get("result"):
-                logger.debug(f"{self.LOG_TAG}主题#{topic['topic_id']} 已锁定/已开奖，跳过")
+                logger.info(
+                    f"{self.LOG_TAG}主题#{topic['topic_id']} 进帖复核已锁定/已开奖(result={detail.get('result')})，跳过"
+                )
                 continue
 
             # 帖内已有自己的楼层：补记本地，并据此决定还缺哪些类型
@@ -2451,10 +2163,14 @@ class HdskyDiceSmart(_PluginBase):
             ):
                 plans = [(t, a) for t, a in plans if t not in self.SMART_BASE_TYPES]
             todo = [(t, a) for t, a in plans if t not in done_types]
+            logger.info(
+                f"{self.LOG_TAG}主题#{topic['topic_id']} 核对楼层: 已有={sorted(done_types) or '无'}，"
+                f"计划={[(t, a) for t, a in plans]}，待下={[(t, a) for t, a in todo]}，"
+                f"当前魔力={self._bonus_text()}"
+            )
             if not todo:
-                logger.debug(
-                    f"{self.LOG_TAG}主题#{topic['topic_id']} 计划类型均已下注 "
-                    f"done={sorted(done_types)} plans={[p[0] for p in plans]}"
+                logger.info(
+                    f"{self.LOG_TAG}主题#{topic['topic_id']} 计划类型均已下注，跳过重复下注"
                 )
                 continue
 
@@ -2500,8 +2216,14 @@ class HdskyDiceSmart(_PluginBase):
                     if acted:
                         return "；".join(acted) + f"；{low_msg}"
                     return low_msg
+                logger.info(
+                    f"{self.LOG_TAG}开始提交第 {idx + 1}/{len(todo)} 注: 主题#{topic['topic_id']} => {bet_type} {amount}"
+                )
                 ok, msg = self._post_bet(topic["topic_id"], bet_type, amount)
                 if ok:
+                    logger.info(
+                        f"{self.LOG_TAG}下注成功: 主题#{topic['topic_id']} => {bet_type} {amount}（剩余魔力≈{self._bonus_text()}）"
+                    )
                     record = {
                         "time": self._now_str(),
                         "date": today,
@@ -3420,10 +3142,12 @@ class HdskyDiceSmart(_PluginBase):
         analysis = self._analyze_200_draws(entries)
         self.save_data("smart_analysis", analysis)
         logger.info(
-            f"{self.LOG_TAG}200把分析: n={analysis['sample_size']} zone={analysis['zone']} "
-            f"score={analysis['signal_score']}/{self._smart_min_score} "
-            f"豹子streak={analysis['baozi_streak']}(cum={analysis['baozi_cum_prob']*100:.1f}%,z={analysis['baozi_z']:+.2f}) "
-            f"顺子streak={analysis['shunzi_streak']}(z={analysis['shunzi_z']:+.2f}) => {analysis['reason']}"
+            f"{self.LOG_TAG}[200把分析] 样本={analysis['sample_size']}/{self._smart_history_rounds} | "
+            f"区间={analysis['zone']} | 信号分={analysis['signal_score']}/{self._smart_min_score} | "
+            f"豹子: 连未出{analysis['baozi_streak']}把, 累概{analysis['baozi_cum_prob']*100:.1f}%(未出{analysis['baozi_miss_prob']*100:.1f}%), "
+            f"实出{analysis['baozi_count']}/{analysis['baozi_expected']:.1f}(z={analysis['baozi_z']:+.2f}) | "
+            f"顺子: 连未出{analysis['shunzi_streak']}把, 实出{analysis['shunzi_count']}/{analysis['shunzi_expected']:.1f}(z={analysis['shunzi_z']:+.2f}) | "
+            f"结论: {analysis['reason']}"
         )
         if not analysis["should_bet"]:
             return []
