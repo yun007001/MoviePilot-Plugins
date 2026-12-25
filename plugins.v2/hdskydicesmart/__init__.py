@@ -11,6 +11,10 @@ from urllib.parse import urljoin, quote
 import pytz
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+try:
+    from apscheduler.triggers.interval import IntervalTrigger
+except Exception:
+    IntervalTrigger = None
 
 from app.core.config import settings
 from app.log import logger
@@ -42,10 +46,10 @@ class HdskyDiceSmart(_PluginBase):
     """HDSky 空论坛掷骰子智能双注版：200把历史数据分析 + 整点半点±5分过滤 + 顺子/豹子自定义随机区间双注。"""
 
     plugin_name = "逮顺捉豹ZZ"
-    plugin_desc = "200把底层数据分析 + 100把豹子概率区间风控 + 整点半点±5分过滤 + 顺子/豹子随机区间各下1注"
+    plugin_desc = "200把底层数据分析 + 100把豹子风控 + 整点半点过滤 + 实时监听指定用户按比例跟注"
     # 相对文件名：与官方插件一致，走前端本地 ./plugin_icon/
     plugin_icon = "random.png"
-    plugin_version = "1.0.3"
+    plugin_version = "1.0.5"
     plugin_author = "yun007001"
     author_url = "https://github.com/yun007001"
     plugin_config_prefix = "hdskydicesmart_"
@@ -61,7 +65,7 @@ class HdskyDiceSmart(_PluginBase):
     )
     BET_TYPES = ("豹子", "顺子", "大", "小")
     # 官方近似赔率（净利润倍数，几乎不抽水）
-    ODDS = {"大": 1.29, "小": 1.29, "顺子": 7.8, "豹子": 33.0}
+    ODDS = {"大": 1.29, "小": 1.29, "顺子": 7.7, "豹子": 33.0}
     # 三枚骰子古典概型（豹子 > 顺子 > 大小）
     CLASSICAL_COUNT = {"豹子": 6, "顺子": 24, "大": 93, "小": 93}
     CLASSICAL_TOTAL = 216
@@ -82,7 +86,7 @@ class HdskyDiceSmart(_PluginBase):
         r"(?:\s*【\s*(豹子|顺子|大|小)\s+([\d,]+)\s*】)?"
     )
     BET_BODY_RE = re.compile(
-        r"^(豹子|顺子|大|小)\s+(?:\u00a0|\s)*(\d+(?:\.\d+)?[wW]?)\s*$",
+        r"^(豹子|顺子|大|小)[\s\u00a0:：]*(\d+(?:,\d{3})*(?:\.\d+)?[wW]?)\s*$",
         re.I,
     )
     RESULT_IN_TITLE_RE = re.compile(r"【\s*(豹子|顺子|大|小)\s+")
@@ -103,10 +107,10 @@ class HdskyDiceSmart(_PluginBase):
     _bet_amount = 500
     _amount_by_type: Dict[str, int] = {}
     # 顺子/豹子自定义随机下注区间
-    _shunzi_amount_min = 500
-    _shunzi_amount_max = 1500
-    _baozi_amount_min = 400
-    _baozi_amount_max = 900
+    _shunzi_amount_min = 8000
+    _shunzi_amount_max = 12000
+    _baozi_amount_min = 3000
+    _baozi_amount_max = 4500
     # 整点/半点开奖时间窗口过滤
     _only_half_hour_draw = True
     _draw_slot_window_min = 5
@@ -140,6 +144,11 @@ class HdskyDiceSmart(_PluginBase):
     _pm_cleanup_every_n = 1
     _fake_browse_max = 0
     _one_topic_per_run = True
+    # 实时监听指定用户跟注（独立于所有其他规则）
+    _follow_enabled = True
+    _follow_users = "yuyehd"
+    _follow_ratio = 0.5
+    _follow_poll_interval = 15
     _username = ""
     _scheduler: Optional[BackgroundScheduler] = None
     _run_lock = threading.Lock()
@@ -159,14 +168,14 @@ class HdskyDiceSmart(_PluginBase):
         self._shunzi_amount_min, self._shunzi_amount_max = self._parse_amount_range(
             config.get("shunzi_amount_min"),
             config.get("shunzi_amount_max"),
-            500,
-            1500,
+            8000,
+            12000,
         )
         self._baozi_amount_min, self._baozi_amount_max = self._parse_amount_range(
             config.get("baozi_amount_min"),
             config.get("baozi_amount_max"),
-            400,
-            900,
+            3000,
+            4500,
         )
         self._only_half_hour_draw = bool(config.get("only_half_hour_draw", True))
         try:
@@ -227,6 +236,27 @@ class HdskyDiceSmart(_PluginBase):
         self._pm_cleanup_every_n = 1
         self._fake_browse_max = 0
         self._one_topic_per_run = True
+        self._follow_enabled = bool(config.get("follow_enabled", True))
+        raw_follow_users = config.get("follow_users")
+        self._follow_users = (
+            "yuyehd" if raw_follow_users is None else str(raw_follow_users).strip()
+        )
+        try:
+            raw_ratio = config.get("follow_ratio")
+            ratio_val = (
+                0.5 if raw_ratio is None or str(raw_ratio).strip() == "" else float(raw_ratio)
+            )
+            self._follow_ratio = max(0.01, min(10.0, ratio_val))
+        except (TypeError, ValueError):
+            self._follow_ratio = 0.5
+        try:
+            raw_poll = config.get("follow_poll_interval")
+            poll_val = (
+                15 if raw_poll is None or str(raw_poll).strip() == "" else int(float(raw_poll))
+            )
+            self._follow_poll_interval = max(5, min(300, poll_val))
+        except (TypeError, ValueError):
+            self._follow_poll_interval = 15
         self._username = (self.get_data("username") or "").strip()
 
         # 未配置时，若站点管理里只有一个天空站，则自动选中
@@ -272,18 +302,49 @@ class HdskyDiceSmart(_PluginBase):
     def get_api(self) -> List[Dict[str, Any]]:
         return []
 
-    def get_service(self) -> List[Dict[str, Any]]:
-        if not self._enabled or not self._cron:
+    def _follow_targets(self) -> List[str]:
+        raw = (self._follow_users or "").strip()
+        if not raw:
             return []
-        return [
-            {
-                "id": "HdskyDiceSmart.Run",
-                "name": "逮顺捉豹ZZ",
-                "trigger": CronTrigger.from_crontab(self._cron),
-                "func": self.run_once,
-                "kwargs": {},
-            }
-        ]
+        self_lower = (self._username or "").strip().lower()
+        targets: List[str] = []
+        seen = set()
+        for part in re.split(r"[,，;；\s]+", raw):
+            name = part.strip()
+            if not name:
+                continue
+            low = name.lower()
+            if low == self_lower or low in seen:
+                continue
+            seen.add(low)
+            targets.append(name)
+        return targets
+
+    def get_service(self) -> List[Dict[str, Any]]:
+        if not self._enabled:
+            return []
+        services: List[Dict[str, Any]] = []
+        if self._cron:
+            services.append(
+                {
+                    "id": "HdskyDiceSmart.Run",
+                    "name": "逮顺捉豹ZZ",
+                    "trigger": CronTrigger.from_crontab(self._cron),
+                    "func": self.run_once,
+                    "kwargs": {},
+                }
+            )
+        if self._follow_enabled and self._follow_targets() and IntervalTrigger is not None:
+            services.append(
+                {
+                    "id": "HdskyDiceSmart.FollowWatch",
+                    "name": "逮顺捉豹ZZ · 实时跟注监听",
+                    "trigger": IntervalTrigger(seconds=self._follow_poll_interval),
+                    "func": self.run_follow_watch,
+                    "kwargs": {},
+                }
+            )
+        return services
 
     def stop_service(self):
         try:
@@ -578,7 +639,7 @@ class HdskyDiceSmart(_PluginBase):
                                         "model": "shunzi_amount_min",
                                         "label": "顺子金额下限",
                                         "type": "number",
-                                        "hint": "默认 500（范围 100~100000）",
+                                        "hint": "默认 8000（范围 100~100000）",
                                         "persistent-hint": True,
                                     },
                                 }
@@ -594,7 +655,7 @@ class HdskyDiceSmart(_PluginBase):
                                         "model": "shunzi_amount_max",
                                         "label": "顺子金额上限",
                                         "type": "number",
-                                        "hint": "默认 1500（区间内随机）",
+                                        "hint": "默认 12000（区间内随机）",
                                         "persistent-hint": True,
                                     },
                                 }
@@ -610,7 +671,7 @@ class HdskyDiceSmart(_PluginBase):
                                         "model": "baozi_amount_min",
                                         "label": "豹子金额下限",
                                         "type": "number",
-                                        "hint": "默认 400（范围 100~100000）",
+                                        "hint": "默认 3000（范围 100~100000）",
                                         "persistent-hint": True,
                                     },
                                 }
@@ -626,7 +687,7 @@ class HdskyDiceSmart(_PluginBase):
                                         "model": "baozi_amount_max",
                                         "label": "豹子金额上限",
                                         "type": "number",
-                                        "hint": "默认 900（区间内随机）",
+                                        "hint": "默认 4500（区间内随机）",
                                         "persistent-hint": True,
                                     },
                                 }
@@ -906,6 +967,98 @@ class HdskyDiceSmart(_PluginBase):
                     "content": [
                         {
                             "component": "VCol",
+                            "props": {"cols": 12},
+                            "content": [
+                                {
+                                    "component": "VAlert",
+                                    "props": {
+                                        "type": "warning",
+                                        "variant": "tonal",
+                                        "density": "compact",
+                                        "text": (
+                                            "实时监听跟注（独立特权规则）：后台按轮询间隔扫描开放帖，一旦发现目标用户下注，"
+                                            "立即按其下注额的设定比例同类型跟注；此规则不受整点/半点、金额上下限、200把评分、止盈止损、每日上限等任何其他规则限制。"
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "component": "VRow",
+                    "content": [
+                        {
+                            "component": "VCol",
+                            "props": {"cols": 12, "md": 3},
+                            "content": [
+                                {
+                                    "component": "VSwitch",
+                                    "props": {
+                                        "model": "follow_enabled",
+                                        "label": "开启实时跟注监听",
+                                        "color": "warning",
+                                    },
+                                }
+                            ],
+                        },
+                        {
+                            "component": "VCol",
+                            "props": {"cols": 12, "md": 3},
+                            "content": [
+                                {
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "follow_users",
+                                        "label": "监听目标用户名",
+                                        "placeholder": "yuyehd",
+                                        "hint": "支持多个用户名，逗号分隔（不区分大小写）",
+                                        "persistent-hint": True,
+                                    },
+                                }
+                            ],
+                        },
+                        {
+                            "component": "VCol",
+                            "props": {"cols": 12, "md": 3},
+                            "content": [
+                                {
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "follow_ratio",
+                                        "label": "跟注比例",
+                                        "type": "number",
+                                        "placeholder": "0.5",
+                                        "hint": "默认 0.5（即 1/2），不受金额上下限限制",
+                                        "persistent-hint": True,
+                                    },
+                                }
+                            ],
+                        },
+                        {
+                            "component": "VCol",
+                            "props": {"cols": 12, "md": 3},
+                            "content": [
+                                {
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "follow_poll_interval",
+                                        "label": "监听轮询间隔（秒）",
+                                        "type": "number",
+                                        "placeholder": "15",
+                                        "hint": "默认 15 秒（范围 5~300 秒）",
+                                        "persistent-hint": True,
+                                    },
+                                }
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "component": "VRow",
+                    "content": [
+                        {
+                            "component": "VCol",
                             "props": {"cols": 12, "md": 4},
                             "content": [
                                 {
@@ -952,15 +1105,19 @@ class HdskyDiceSmart(_PluginBase):
             "bet_mode": "smart_dual",
             "fixed_types": ["顺子", "豹子"],
             "bet_amount": 500,
-            "shunzi_amount_min": 500,
-            "shunzi_amount_max": 1500,
-            "baozi_amount_min": 400,
-            "baozi_amount_max": 900,
+            "shunzi_amount_min": 8000,
+            "shunzi_amount_max": 12000,
+            "baozi_amount_min": 3000,
+            "baozi_amount_max": 4500,
             "only_half_hour_draw": True,
             "draw_slot_window_min": 5,
             "baozi_deep_water_rounds": 100,
             "deep_water_action": "conservative",
             "smart_min_score": 35,
+            "follow_enabled": True,
+            "follow_users": "yuyehd",
+            "follow_ratio": 0.5,
+            "follow_poll_interval": 15,
             "amount_大": "",
             "amount_小": "",
             "amount_顺子": "",
@@ -1415,6 +1572,19 @@ class HdskyDiceSmart(_PluginBase):
                                             "component": "VChip",
                                             "props": {"size": "small", "color": "info", "variant": "tonal"},
                                             "text": slot_desc,
+                                        },
+                                        {
+                                            "component": "VChip",
+                                            "props": {
+                                                "size": "small",
+                                                "color": "warning" if self._follow_enabled else "secondary",
+                                                "variant": "tonal",
+                                            },
+                                            "text": (
+                                                f"实时跟注：{','.join(self._follow_targets()) or '未设'} ×{self._follow_ratio:g} ({self._follow_poll_interval}s)"
+                                                if self._follow_enabled
+                                                else "实时跟注：已关闭"
+                                            ),
                                         },
                                     ],
                                 },
@@ -1954,6 +2124,7 @@ class HdskyDiceSmart(_PluginBase):
                 f"half_hour={self._only_half_hour_draw}(±{self._draw_slot_window_min}m) "
                 f"rounds={self._smart_history_rounds} dw={self._baozi_deep_water_rounds}/{self._deep_water_action} "
                 f"min_score={self._smart_min_score} "
+                f"follow={self._follow_enabled}({self._follow_users}x{self._follow_ratio:g}/{self._follow_poll_interval}s) "
                 f"martingale_side={self._martingale_start_side} "
                 f"cleanup_pm={self._cleanup_rating_pm} "
                 f"site_id={self._site_id} cron={self._cron} 下次周期≈{next_run}"
@@ -1999,6 +2170,15 @@ class HdskyDiceSmart(_PluginBase):
 
         if self._humanize and self._in_idle_hours():
             return f"不活跃时段({self._idle_hours})，跳过下注"
+
+        # 实时跟注优先独立执行（不受每日上限、止盈止损、整点半点、金额上下限等规则限制）
+        if self._follow_enabled and self._follow_targets():
+            try:
+                fw_acted = self._run_follow_watch_scan(open_topics=None)
+                if fw_acted:
+                    logger.info(f"{self.LOG_TAG}[实时跟注] 本轮跟注完成: {'；'.join(fw_acted)}")
+            except Exception as e:
+                logger.warning(f"{self.LOG_TAG}[实时跟注] 执行异常: {e}")
 
         # 先同步未结算记录与观影券
         self._sync_pending_results()
@@ -2266,6 +2446,154 @@ class HdskyDiceSmart(_PluginBase):
         if not acted:
             return "有开放帖，但均已下注或不可投"
         return "；".join(acted)
+
+    # ------------------------------------------------------------------ #
+    # 实时监听指定用户跟注（独立于所有其他规则）
+    # ------------------------------------------------------------------ #
+    def run_follow_watch(self):
+        """高频轮询入口：监听指定用户在开放帖中的下注并按比例跟注，完全绕过其他所有限制。"""
+        if not self._enabled or not self._follow_enabled:
+            return
+        targets = self._follow_targets()
+        if not targets:
+            return
+        if not self._run_lock.acquire(blocking=False):
+            logger.debug(f"{self.LOG_TAG}[实时跟注] 主任务正在执行，跳过本次轮询")
+            return
+        try:
+            ok, msg = self._load_site_auth()
+            if not ok:
+                logger.warning(f"{self.LOG_TAG}[实时跟注] 站点认证未就绪: {msg}")
+                return
+            if not self._ensure_username():
+                logger.warning(f"{self.LOG_TAG}[实时跟注] Cookie 无效或无法识别用户名")
+                return
+            acted = self._run_follow_watch_scan(open_topics=None)
+            self.save_data(
+                "last_follow_watch",
+                {
+                    "time": self._now_str(),
+                    "targets": targets,
+                    "ratio": self._follow_ratio,
+                    "acted": acted,
+                },
+            )
+            if acted:
+                logger.info(f"{self.LOG_TAG}[实时跟注] 本次轮询完成: {'；'.join(acted)}")
+        except Exception as e:
+            logger.error(f"{self.LOG_TAG}[实时跟注] 轮询异常: {e}", exc_info=True)
+        finally:
+            self._run_lock.release()
+
+    def _run_follow_watch_scan(
+        self, open_topics: Optional[List[Dict[str, Any]]] = None
+    ) -> List[str]:
+        """
+        扫描开放帖，检测目标用户下注并按 follow_ratio 跟注同类型。
+        严格独立：不检查整点/半点、金额上下限、200把评分、深水风控、每日上限、止盈止损、魔力下限或一轮一帖。
+        """
+        targets = self._follow_targets()
+        if not targets:
+            return []
+        target_map = {t.lower(): t for t in targets}
+
+        if open_topics is None:
+            topics = self._list_forum_topics(pages=1)
+            open_topics = [t for t in topics if t.get("open")]
+
+        if not open_topics:
+            logger.debug(f"{self.LOG_TAG}[实时跟注] 当前无开放帖")
+            return []
+
+        followed_pids: List[str] = list(self.get_data("followed_pids") or [])
+        followed_set = set(followed_pids)
+        acted: List[str] = []
+        placed_count = 0
+
+        for topic in open_topics:
+            topic_id = str(topic.get("topic_id") or "")
+            draw_time = topic.get("draw_time") or ""
+            if not topic_id:
+                continue
+            if draw_time and not self._is_before_draw(draw_time):
+                continue
+
+            detail = self._fetch_topic_detail(topic_id, max_pages=10)
+            if not detail or detail.get("locked") or detail.get("result"):
+                continue
+
+            posts = detail.get("posts") or []
+            for post in posts:
+                uname = (post.get("username") or "").strip()
+                if not uname or uname.lower() not in target_map:
+                    continue
+                if self._username and uname.lower() == self._username.strip().lower():
+                    continue
+                bet_type = post.get("bet_type")
+                target_amount = post.get("amount")
+                pid = str(post.get("pid") or "")
+                if not bet_type or not target_amount or target_amount <= 0 or not pid:
+                    continue
+
+                pid_key = f"{topic_id}:{pid}"
+                if pid_key in followed_set:
+                    continue
+
+                # 严格按比例计算，不走 _clamp_amount，不受金额上下限限制
+                follow_amount = max(1, int(round(float(target_amount) * float(self._follow_ratio))))
+                logger.info(
+                    f"{self.LOG_TAG}[实时跟注] 捕获目标下注: 用户={uname} 帖=#{topic_id}(开奖={draw_time}) "
+                    f"pid={pid} 原注={bet_type} {target_amount} -> 准备跟注 {bet_type} {follow_amount} "
+                    f"(比例={self._follow_ratio:g}，已绕过所有常规规则)"
+                )
+
+                if placed_count > 0 and self._reply_interval > 0:
+                    logger.info(f"{self.LOG_TAG}[实时跟注] 等待回帖防刷间隔 {self._reply_interval}s")
+                    time.sleep(self._reply_interval)
+
+                ok, msg = self._post_bet(topic_id, bet_type, follow_amount)
+                if ok:
+                    placed_count += 1
+                    followed_pids.append(pid_key)
+                    if len(followed_pids) > 500:
+                        followed_pids = followed_pids[-500:]
+                    followed_set.add(pid_key)
+                    self.save_data("followed_pids", followed_pids)
+
+                    record = {
+                        "date": self._today_str(),
+                        "time": self._now_str(),
+                        "topic_id": topic_id,
+                        "draw_time": draw_time,
+                        "url": (
+                            f"{self.BASE_URL}/forums.php?action=viewtopic"
+                            f"&forumid={self.FORUM_ID}&topicid={topic_id}"
+                        ),
+                        "bet_type": bet_type,
+                        "amount": follow_amount,
+                        "mode": f"follow:{uname}",
+                        "follow_target": uname,
+                        "follow_pid": pid,
+                        "follow_target_amount": int(target_amount),
+                        "result": None,
+                        "profit": None,
+                        "got_ticket": False,
+                        "status": "pending",
+                        "settle_notified": False,
+                    }
+                    self._append_history(record)
+                    self._consume_bonus(int(follow_amount))
+                    summary = f"跟注{uname}:{bet_type} {follow_amount}(原{target_amount}) @#{topic_id}"
+                    acted.append(summary)
+                    logger.info(f"{self.LOG_TAG}[实时跟注] 下注成功: {summary}")
+                    self._notify_bet_success(record)
+                else:
+                    fail_msg = f"跟注失败#{topic_id}:{uname}:{bet_type} {follow_amount}:{msg}"
+                    acted.append(fail_msg)
+                    logger.warning(f"{self.LOG_TAG}[实时跟注] {fail_msg}")
+                    self._notify_bet_failure(topic_id, f"跟注{uname} {bet_type} {follow_amount}: {msg}")
+
+        return acted
 
     # ------------------------------------------------------------------ #
     # HTTP / 解析
@@ -2665,25 +2993,42 @@ class HdskyDiceSmart(_PluginBase):
         result = tm.group(2) if tm else None
         dice = tm.group(3) if tm else None
         locked = ("锁定" in title) or bool(result) or ("compose" not in first)
-        pages = self._topic_page_count(first)
-        pages = min(pages, max_pages)
+        total_pages = self._topic_page_count(first)
+        if total_pages <= max_pages:
+            extra_pages = list(range(1, total_pages))
+        else:
+            # 超过 max_pages 时抓最新尾页，避免漏掉最新跟注楼层
+            start_page = max(1, total_pages - max(1, max_pages - 1))
+            extra_pages = list(range(start_page, total_pages))
+        pages = 1 + len(extra_pages)
         logger.debug(
             f"{self.LOG_TAG}主题#{topic_id} title={title[:60]} result={result} "
-            f"locked={locked} pages={pages} username={self._username}"
+            f"locked={locked} pages={pages}/{total_pages} username={self._username}"
         )
         html_all = first
-        for page in range(1, pages):
+        for page in extra_pages:
             more = self._get(
                 f"/forums.php?action=viewtopic&forumid={self.FORUM_ID}&topicid={topic_id}&page={page}"
             )
             if more:
                 html_all += more
 
+        raw_posts = self._parse_posts(html_all)
+        all_posts: List[Dict[str, Any]] = []
+        seen_pids = set()
+        for post in raw_posts:
+            pid = post.get("pid")
+            if pid and pid in seen_pids:
+                continue
+            if pid:
+                seen_pids.add(pid)
+            all_posts.append(post)
+
         self_bets: List[Dict[str, Any]] = []
         got_ticket = False
         profit_total = None
         if self._username:
-            for post in self._parse_posts(html_all):
+            for post in all_posts:
                 if post["username"] != self._username:
                     continue
                 logger.debug(
@@ -2719,11 +3064,13 @@ class HdskyDiceSmart(_PluginBase):
             "result": result,
             "dice": dice,
             "locked": locked,
+            "posts": all_posts,
             "self_bet": self_bet,
             "self_bets": self_bets,
             "got_ticket": got_ticket,
             "profit": profit_total,
             "pages": pages,
+            "total_pages": total_pages,
         }
 
     @staticmethod
@@ -2809,6 +3156,9 @@ class HdskyDiceSmart(_PluginBase):
             return False, "请求失败"
         if "该页面必须在登录后才能访问" in html:
             return False, "Cookie 失效"
+        if "错误" in (html or "") and "登录" not in (html or ""):
+            err = re.search(r"<h1[^>]*>错误[:：]?(.*?)</h1>", html or "", re.S)
+            return False, re.sub(r"<[^>]+>", "", err.group(1)).strip() if err else "发帖错误"
         # 成功后通常会跳回主题；再读一次确认对应类型是否出现
         self._human_pause(0.5, 1.5)
         detail = self._fetch_topic_detail(topic_id, max_pages=2)
@@ -2821,9 +3171,6 @@ class HdskyDiceSmart(_PluginBase):
         # 有些站点 post 后直接带上自己的回复
         if self._username and self._username in (html or "") and bet_type in (html or ""):
             return True, "ok"
-        if "错误" in (html or "") and "登录" not in (html or ""):
-            err = re.search(r"<h1[^>]*>错误[:：]?(.*?)</h1>", html or "", re.S)
-            return False, re.sub(r"<[^>]+>", "", err.group(1)).strip() if err else "发帖错误"
         # 宽松成功：没有明显错误页
         if html and "compose" in html and body not in html:
             # 仍在发帖页，可能失败
